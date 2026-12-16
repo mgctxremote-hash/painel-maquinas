@@ -46,7 +46,7 @@ NOMES_COMPLETOS = {
     "RAM.6": "Râmula 6",
     "RAM 7": "Râmula 7",
     "RAM.7": "Râmula 7",
-    "RAM 8", "RAM.8", "Râmula 8",
+    "RAM 8": "Râmula 8",
     "SANF 2": "Sanfor 2",
     "SANF 3": "Sanfor 3",
     "CALAND": "Calandra",
