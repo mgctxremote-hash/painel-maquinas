@@ -1,4 +1,7 @@
-import json
+import ast
+import warnings
+
+painel_code = '''import json
 import requests
 import streamlit as st
 import streamlit.components.v1 as components
@@ -167,6 +170,7 @@ st.markdown(
         gap: 0 !important;
     }
     section[data-testid="stMain"] iframe,
+    [data-testid="stElementContainer"] iframe,
     .main iframe {
         width: 100vw !important;
         height: 100vh !important;
@@ -202,7 +206,7 @@ CONFIG_FRONTEND = {
     "initialData": carregar_snapshot_inicial(),
 }
 
-HTML_PAINEL = """<!DOCTYPE html>
+HTML_PAINEL = r"""<!DOCTYPE html>
 <html lang="pt-PT">
 <head>
 <meta charset="UTF-8" />
@@ -1178,10 +1182,8 @@ body.density-grande .zsql-sub-meta {
    RESPONSIVO TELEMÓVEL (1 COLUNA, SCROLL NORMAL, SEM DIVISÓRIAS)
    ========================================================================== */
 @media (max-width: 820px) {
-    html, body, #app {
+    #app {
         overflow-y: auto;
-        height: auto;
-        min-height: 100dvh;
         -webkit-overflow-scrolling: touch;
     }
 
@@ -1192,7 +1194,7 @@ body.density-grande .zsql-sub-meta {
 
     .workspace {
         overflow: visible;
-        height: auto;
+        flex: none;
         padding: 8px;
     }
 
@@ -1331,10 +1333,10 @@ function normalizarTexto(texto) {
 
 function escapeHtml(str) {
     return String(str || "")
-        .replace(/&/g, "&")
-        .replace(/</g, "<")
-        .replace(/>/g, ">")
-        .replace(/"/g, """);
+        .replace(/&/g, "&" + "amp;")
+        .replace(/</g, "&" + "lt;")
+        .replace(/>/g, "&" + "gt;")
+        .replace(/"/g, "&" + "quot;");
 }
 
 const OCULTAS_SET = new Set((CFG.maquinasOcultas || []).map(normalizarTexto));
@@ -1427,18 +1429,31 @@ function parseLisbonWallToUtcMs(y, mo, d, h, mi, s) {
 }
 
 function parseInicioMs(inicioStr) {
-    const m = String(inicioStr || "").match(/^(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}):(\d{2}):(\d{2})$/);
-    if (!m) return null;
-    return parseLisbonWallToUtcMs(
-        Number(m[3]), Number(m[2]), Number(m[1]),
-        Number(m[4]), Number(m[5]), Number(m[6])
-    );
+    const s = String(inicioStr || "").trim();
+    let m = s.match(/^(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}):(\d{2}):(\d{2})$/);
+    if (m) {
+        return parseLisbonWallToUtcMs(
+            Number(m[3]), Number(m[2]), Number(m[1]),
+            Number(m[4]), Number(m[5]), Number(m[6])
+        );
+    }
+    m = s.match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})$/);
+    if (m) {
+        return parseLisbonWallToUtcMs(
+            Number(m[1]), Number(m[2]), Number(m[3]),
+            Number(m[4]), Number(m[5]), Number(m[6])
+        );
+    }
+    return null;
 }
 
 function formatInicioCurto(inicioStr) {
-    const m = String(inicioStr || "").match(/^(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}):(\d{2})/);
-    if (!m) return "--";
-    return `${m[3]}-${m[2]}-${m[1]} ${m[4]}:${m[5]}`;
+    const s = String(inicioStr || "").trim();
+    let m = s.match(/^(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}):(\d{2})/);
+    if (m) return `${m[3]}-${m[2]}-${m[1]} ${m[4]}:${m[5]}`;
+    m = s.match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})/);
+    if (m) return `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}`;
+    return "--";
 }
 
 function calcularOffsetZsqlMs(dados) {
@@ -1639,7 +1654,7 @@ function montarDetalhesHtml(m, isPinned, inicioStr, energia, pesoVapor) {
     const id = obterIdMaquina(m);
     const dataCurta = formatInicioCurto(inicioStr);
     const isVapor = normalizarTexto(energia) === "VAPOR";
-    const pesoTxt = isVapor ? `Vapor: ${pesoVapor} Pts` : `Sem consumo de vapor`;
+    const pesoTxt = isVapor ? `Vapor: ${pesoVapor} Pts` : "Sem consumo de vapor";
     return `
         <div class="zsql-details" onclick="event.stopPropagation()">
             <div class="zsql-details-info">
@@ -1836,9 +1851,11 @@ function calcularFlexColunas() {
 
 function aplicarLargurasNoDom() {
     const flexes = calcularFlexColunas();
-    CFG.ordemSetores.forEach((s, i) => {
-        const col = document.querySelector(`.sector-col[data-sector="${CSS.escape(s)}"]`);
-        if (col && !uiState.minimizedSectors[s]) {
+    const cols = document.querySelectorAll(".sector-col[data-sector]");
+    cols.forEach(col => {
+        const s = col.dataset.sector;
+        const i = CFG.ordemSetores.indexOf(s);
+        if (i !== -1 && !uiState.minimizedSectors[s]) {
             col.style.flex = `1 1 ${flexes[i].toFixed(2)}%`;
         }
     });
@@ -2357,9 +2374,26 @@ buscarFirebase();
 </html>
 """
 
-html_final = HTML_PAINEL.replace(
-    "__CONFIG_JSON__",
-    json.dumps(CONFIG_FRONTEND, ensure_ascii=False),
-)
+config_json_seguro = json.dumps(CONFIG_FRONTEND, ensure_ascii=False).replace("</", "<\\/")
+html_final = HTML_PAINEL.replace("__CONFIG_JSON__", config_json_seguro)
 
 components.html(html_final, height=900, scrolling=False)
+'''
+
+# Validate Python syntax strictly (turning SyntaxWarnings into errors)
+with warnings.catch_warnings():
+    warnings.simplefilter("error")
+    ast.parse(painel_code)
+    compile(painel_code, "painel.py", "exec")
+
+# Verify no unescaped triple quotes inside HTML_PAINEL and check line count
+lines = painel_code.splitlines()
+assert len(lines) > 800
+
+with open("painel.txt", "w", encoding="utf-8", newline="\n") as f:
+    f.write(painel_code)
+
+with open("painel.py", "w", encoding="utf-8", newline="\n") as f:
+    f.write(painel_code)
+
+print(f"OK! Linhas: {len(lines)}, Bytes: {len(painel_code.encode('utf-8'))}")
