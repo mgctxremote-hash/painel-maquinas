@@ -54,17 +54,17 @@ NOMES_COMPLETOS = {
     "SANF 2": "Sanfor 2",
     "SANF 3": "Sanfor 3",
     "CALAND": "Calandra",
-    "ESM.6": "Esmeriladora 6",
-    "ESM 6": "Esmeriladora 6",
-    "ESM.7": "Esmeriladora 7",
-    "ESM 7": "Esmeriladora 7",
-    "POLI 2": "Polimerizadora 2",
+    "ESM.6": "Esmeril 6",
+    "ESM 6": "Esmeril 6",
+    "ESM.7": "Esmeril 7",
+    "ESM 7": "Esmeril 7",
+    "POLI 2": "Polmerizador 2",
     "BIC 5": "BIC 5",
     "THIES 1": "Thies 1",
     "THIES 2": "Thies 2",
 
     # Preparação
-    "SEC 33": "Secador 33",
+    "SEC 33": "Secadeira 33",
     "GAS 1": "Gaseadeira 1",
     "GAS 2": "Gaseadeira 2",
     "ENR 1": "Enrolador 1",
@@ -78,10 +78,10 @@ NOMES_COMPLETOS = {
     "ROT-PREP": "Rotativa Preparação",
 
     # Tinturaria
-    "ESC 1": "Escovadeira 1",
-    "ESC 2": "Escovadeira 2",
+    "ESC 1": "Gigger 1",
+    "ESC 2": "Gigger 2",
     "ENR-TINT": "Enrolador Tinturaria",
-    "PAD Steam 2": "PAD Steam 2",
+    "PAD 2": "PAD 2",
     "TERM 3": "Termofixação 3",
     "KUST 1": "Kuster 1",
     "KUST 3": "Kuster 3",
@@ -97,7 +97,7 @@ ORDEM_SETORES_COLUNAS = ["Preparação", "Acabamentos", "Tinturaria"]
 SETORES_MAQUINAS = {
     "Preparação": [
         "LP3I", "LP3II", "LP2I", "LP2II", "LP5",
-        "SEC 33", "Secador 33",
+        "SEC 33", "Secadeira 33",
         "GAS 1", "Gaseadeira 1",
         "GAS 2", "Gaseadeira 2",
         "ENR 1", "Enrolador 1",
@@ -112,10 +112,10 @@ SETORES_MAQUINAS = {
         "RAM 5", "RAM.5", "Râmula 5",
         "RAM 6", "RAM.6", "Râmula 6",
         "RAM 7", "RAM.7", "Râmula 7",
-        "ESM.6", "ESM 6", "Esmeriladora 6",
-        "ESM.7", "ESM 7", "Esmeriladora 7",
+        "ESM.6", "ESM 6", "Esmeril 6",
+        "ESM.7", "ESM 7", "Esmeril 7",
         "BIC 5",
-        "POLI 2", "Polimerizadora 2",
+        "POLI 2", "Polmerizador 2",
         "SANF 2", "Sanfor 2",
         "SANF 3", "Sanfor 3",
         "CALAND", "Calandra",
@@ -123,11 +123,11 @@ SETORES_MAQUINAS = {
         "THIES 2", "Thies 2",
     ],
     "Tinturaria": [
-        "ESC 1", "Escovadeira 1",
-        "ESC 2", "Escovadeira 2",
+        "ESC 1", "Gigger 1",
+        "ESC 2", "Gigger 2",
         "ENR-TINT", "Enrolador Tinturaria",
         "M.L.6",
-        "PAD Steam 2",
+        "PAD 2",
         "TERM 3", "Termofixação 3",
         "KUST 1", "Kuster 1",
         "KUST 3", "Kuster 3",
@@ -227,8 +227,8 @@ def chave_ordenacao_maquina(m: dict):
 
 # Pesos de Vapor
 PESO_VAPOR = {
-    "LP5": 5, "Secador 33": 5, "SEC 33": 5, "PAD Steam 2": 4,
-    "Escovadeira 1": 4, "ESC 1": 4,
+    "LP5": 5, "Secadeira 33": 5, "SEC 33": 5, "PAD 2": 4,
+    "Gigger 1": 4, "ESC 1": 4,
     "Enrolador 1": 1, "ENR 1": 1, "Enrolador 2": 1, "ENR 2": 1,
     "Calandra": 2, "CALAND": 2
 }
