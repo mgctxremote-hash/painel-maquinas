@@ -1,19 +1,14 @@
-import re
-import time
-import unicodedata
+import json
 import requests
 import streamlit as st
 import streamlit.components.v1 as components
-from datetime import datetime
-from zoneinfo import ZoneInfo
 
 # 1. CONFIGURAÇÃO DA PÁGINA
-st.set_page_config(page_title="Painel Central - Biomassa", layout="wide")
+st.set_page_config(page_title="Painel Central - Biomassa", page_icon="🔥", layout="wide")
 
 # 2. LIGAÇÃO AO FIREBASE
 FIREBASE_URL = "https://caldeiras-99-default-rtdb.europe-west1.firebasedatabase.app"
 CAMINHO_FIREBASE = f"{FIREBASE_URL}/painel_biomassa.json"
-TZ_LISBOA = ZoneInfo("Europe/Lisbon")
 
 # ==============================================================================
 # FILTRO DE MÁQUINAS OCULTAS (IGNORA ACENTOS E MAIÚSCULAS)
@@ -25,14 +20,14 @@ MAQUINAS_OCULTAS = [
     "KUST 1", "Kuster 1",
     "KUST 3", "Kuster 3",
     "TERM 3", "Termofixação 3",
-    "M.L.6", "ENR 1","Enrolador 1",
+    "M.L.6", "ENR 1", "Enrolador 1",
     "ENR 2", "Enrolador 2",
     "ENR-TINT", "Enrolador Tinturaria",
 ]
 
 TERMOS_OCULTOS = [
     "ROTATIVA",
-    "ROT-","ENR 1","Enrolador 1",
+    "ROT-", "ENR 1", "Enrolador 1",
     "ENR 2", "Enrolador 2",
     "ENR-TINT", "Enrolador Tinturaria",
 ]
@@ -135,460 +130,828 @@ SETORES_MAQUINAS = {
     ],
 }
 
-def normalizar_texto(texto: str) -> str:
-    texto = str(texto or "").strip().upper()
-    sem_acento = "".join(
-        ch for ch in unicodedata.normalize("NFD", texto)
-        if unicodedata.category(ch) != "Mn"
-    )
-    return " ".join(sem_acento.split())
-
-def chave_natural(texto: str):
-    """Ordena números de forma natural (ex: Râmula 2 antes de Râmula 10)."""
-    partes = re.split(r"(\d+)", normalizar_texto(texto))
-    return [int(p) if p.isdigit() else p for p in partes]
-
-OCULTAS_NORMALIZADAS = {normalizar_texto(nome) for nome in MAQUINAS_OCULTAS}
-TERMOS_OCULTOS_NORMALIZADOS = [normalizar_texto(termo) for termo in TERMOS_OCULTOS]
-
-MAPA_NOMES_COMPLETOS = {
-    normalizar_texto(chave): valor
-    for chave, valor in NOMES_COMPLETOS.items()
-}
-
-MAPA_SETOR = {}
-for nome_setor, lista_maqs in SETORES_MAQUINAS.items():
-    for item_maq in lista_maqs:
-        MAPA_SETOR[normalizar_texto(item_maq)] = nome_setor
-
-def obter_estado_base(m: dict) -> str:
-    return normalizar_texto(m.get("estado_base", "VERMELHO"))
-
-def obter_nome_completo(m: dict) -> str:
-    codigo_norm = normalizar_texto(m.get("codigo", ""))
-    maquina_norm = normalizar_texto(m.get("maquina", ""))
-    if codigo_norm in MAPA_NOMES_COMPLETOS:
-        return MAPA_NOMES_COMPLETOS[codigo_norm]
-    if maquina_norm in MAPA_NOMES_COMPLETOS:
-        return MAPA_NOMES_COMPLETOS[maquina_norm]
-    return str(m.get("maquina") or m.get("codigo") or "--").strip()
-
-def deve_ocultar(m: dict) -> bool:
-    codigo = normalizar_texto(m.get("codigo", ""))
-    nome = normalizar_texto(m.get("maquina", ""))
-    nome_completo = normalizar_texto(obter_nome_completo(m))
-
-    if (
-        codigo in OCULTAS_NORMALIZADAS
-        or nome in OCULTAS_NORMALIZADAS
-        or nome_completo in OCULTAS_NORMALIZADAS
-    ):
-        return True
-
-    for termo in TERMOS_OCULTOS_NORMALIZADOS:
-        if termo and (termo in codigo or termo in nome or termo in nome_completo):
-            return True
-
-    return False
-
-def identificar_setor(m: dict) -> str:
-    codigo = normalizar_texto(m.get("codigo", ""))
-    nome = normalizar_texto(m.get("maquina", ""))
-    nome_completo = normalizar_texto(obter_nome_completo(m))
-    return (
-        MAPA_SETOR.get(codigo)
-        or MAPA_SETOR.get(nome)
-        or MAPA_SETOR.get(nome_completo)
-        or "Outros"
-    )
-
-def chave_ordenacao_maquina(m: dict):
-    """
-    Ordem de cima para baixo dentro de cada coluna de setor:
-      1º Arranque (VERDE a piscar) e Ligada (VERDE fixa)
-      2º Manutenção (amarelo)
-      3º Setup (laranja)
-      4º Parando (VERMELHO a piscar) e Parada (VERMELHO fixa)
-    """
-    estado = obter_estado_base(m)
-    piscando = bool(m.get("piscando", False))
-    prioridade_estado = {
-        "VERDE": 0,
-        "AMARELO_MANUTENCAO": 1,
-        "AMARELO_SETUP": 2,
-        "VERMELHO": 3,
-    }.get(estado, 2)
-
-    return (
-        prioridade_estado,
-        0 if piscando else 1,
-        chave_natural(obter_nome_completo(m)),
-    )
-
 # Pesos de Vapor
 PESO_VAPOR = {
     "LP5": 5, "Secadeira 33": 5, "SEC 33": 5, "PAD 2": 4,
     "Gigger 1": 4, "ESC 1": 4,
     "Enrolador 1": 1, "ENR 1": 1, "Enrolador 2": 1, "ENR 2": 1,
-    "Calandra": 2, "CALAND": 2
+    "Calandra": 2, "CALAND": 2,
 }
 
-MAPA_PESO_VAPOR = {
-    normalizar_texto(chave): valor
-    for chave, valor in PESO_VAPOR.items()
+# ==============================================================================
+# REMOVE MARGENS DO STREAMLIT PARA O PAINEL OCUPAR 100% DO ECRÃ
+# ==============================================================================
+st.markdown(
+    """
+    <style>
+    html, body, [data-testid="stAppViewContainer"], [data-testid="stMain"] {
+        margin: 0 !important;
+        padding: 0 !important;
+        overflow: hidden !important;
+        background-color: #0f1117 !important;
+    }
+    header[data-testid="stHeader"],
+    [data-testid="stToolbar"],
+    [data-testid="stDecoration"],
+    footer {
+        display: none !important;
+    }
+    .block-container,
+    [data-testid="stMainBlockContainer"] {
+        padding: 0 !important;
+        margin: 0 !important;
+        max-width: 100% !important;
+        width: 100% !important;
+    }
+    [data-testid="stVerticalBlock"] {
+        gap: 0 !important;
+    }
+    section[data-testid="stMain"] iframe,
+    .main iframe {
+        width: 100vw !important;
+        height: 100vh !important;
+        height: 100dvh !important;
+        border: none !important;
+        display: block !important;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+def carregar_snapshot_inicial():
+    """Carrega um snapshot inicial no servidor para abertura instantânea."""
+    try:
+        resp = requests.get(CAMINHO_FIREBASE, timeout=4)
+        resp.raise_for_status()
+        return resp.json()
+    except Exception:
+        return None
+
+
+CONFIG_FRONTEND = {
+    "firebaseUrl": CAMINHO_FIREBASE,
+    "pollMs": 2000,
+    "maquinasOcultas": MAQUINAS_OCULTAS,
+    "termosOcultos": TERMOS_OCULTOS,
+    "nomesCompletos": NOMES_COMPLETOS,
+    "ordemSetores": ORDEM_SETORES_COLUNAS,
+    "setoresMaquinas": SETORES_MAQUINAS,
+    "pesoVapor": PESO_VAPOR,
+    "initialData": carregar_snapshot_inicial(),
 }
 
-def obter_peso_vapor(m: dict) -> int:
-    for campo in (obter_nome_completo(m), m.get("maquina", ""), m.get("codigo", "")):
-        chave = normalizar_texto(campo)
-        if chave in MAPA_PESO_VAPOR:
-            return MAPA_PESO_VAPOR[chave]
-    return 2
-
-# 3. ESTILOS VISUAIS (CABEÇALHO COMPACTO + CARDS MAIORES + ZSQL02)
-st.markdown("""
+HTML_PAINEL = """<!DOCTYPE html>
+<html lang="pt-PT">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <style>
-/* Reduz o espaço vazio superior padrão do Streamlit para caber mais máquinas */
-.block-container {
-    padding-top: 3.8 !important;
-    padding-bottom: 0.8 !important;
-    padding-left: 1.5rem !important;
-    padding-right: 1.5rem !important;
+:root {
+    --bg-app: #0f1117;
+    --bg-panel: #161a24;
+    --bg-panel-alt: #1b202d;
+    --border-subtle: rgba(148, 163, 184, 0.20);
+    --text-main: #f1f5f9;
+    --text-muted: #94a3b8;
+
+    /* Variáveis de densidade (padrão: compacto) */
+    --card-min-w: 245px;
+    --card-radius: 5px;
+    --card-gap: 7px;
+    --header-pad: 4px 8px;
+    --header-font: 13.5px;
+    --pill-font: 9.5px;
+    --pill-pad: 1px 6px;
+    --body-pad: 5px 8px 6px 8px;
+    --tempo-font: 13px;
+    --energia-font: 10px;
+    --faixa-h: 4px;
 }
 
-@keyframes zsql-blink-header {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.15; }
+body.density-normal {
+    --card-min-w: 310px;
+    --card-gap: 9px;
+    --header-pad: 7px 10px;
+    --header-font: 15px;
+    --pill-font: 10.5px;
+    --pill-pad: 2px 8px;
+    --body-pad: 8px 11px 9px 11px;
+    --tempo-font: 14.5px;
+    --energia-font: 11px;
+    --faixa-h: 5px;
 }
 
-@keyframes zsql-blink-borda {
-    0%, 100% { box-shadow: 0 0 0 2px #8c8c8c; }
-    50% { box-shadow: 0 0 16px 4px #FFD700; }
+body.density-grande {
+    --card-min-w: 430px;
+    --card-gap: 11px;
+    --header-pad: 9px 12px;
+    --header-font: 16.5px;
+    --pill-font: 11px;
+    --pill-pad: 2px 9px;
+    --body-pad: 11px 14px 12px 14px;
+    --tempo-font: 16px;
+    --energia-font: 12px;
+    --faixa-h: 6px;
 }
 
-/* Cabeçalho superior compacto */
-.zsql-topbar {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 12px;
-    background-color: rgba(255, 255, 255, 0.04);
-    border: 1px solid rgba(140, 140, 140, 0.30);
-    border-radius: 6px;
-    padding: 8px 14px;
-    margin-bottom: 12px;
-    font-family: "Segoe UI", Arial, sans-serif;
-}
-
-.zsql-topbar-title {
-    font-size: 18px;
-    font-weight: 800;
-    letter-spacing: 0.3px;
+* {
+    box-sizing: border-box;
     margin: 0;
+    padding: 0;
 }
 
-.zsql-topbar-stats {
+html, body {
+    width: 100%;
+    height: 100%;
+    background: var(--bg-app);
+    color: var(--text-main);
+    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+    overflow: hidden;
+    user-select: none;
+}
+
+#app {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100vh;
+    height: 100dvh;
+    overflow: hidden;
+}
+
+/* ==========================================================================
+   TOPBAR (CARGA REAL + FILTROS + DENSIDADE + SOM + RESET)
+   ========================================================================== */
+.topbar {
+    flex-shrink: 0;
+    background: var(--bg-panel);
+    border-bottom: 1px solid var(--border-subtle);
+    padding: 6px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    z-index: 20;
+}
+
+.topbar-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.brand-group {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.brand-title {
+    font-size: 16px;
+    font-weight: 800;
+    letter-spacing: 0.2px;
+    white-space: nowrap;
+}
+
+.stats-group {
     display: flex;
     align-items: center;
     flex-wrap: wrap;
-    gap: 14px;
+    gap: 8px;
 }
 
-.zsql-stat-chip {
-    display: flex;
+.stat-chip {
+    display: inline-flex;
     align-items: center;
     gap: 6px;
-    font-size: 13px;
+    font-size: 12px;
     font-weight: 700;
-    background-color: rgba(70, 130, 180, 0.14);
+    background: rgba(70, 130, 180, 0.14);
     border: 1px solid rgba(70, 130, 180, 0.35);
-    padding: 4px 10px;
+    padding: 3px 9px;
     border-radius: 5px;
+    white-space: nowrap;
 }
 
-.zsql-stat-chip-verde {
-    background-color: rgba(0, 168, 63, 0.18);
+.stat-chip-verde {
+    background: rgba(0, 168, 63, 0.18);
     border-color: rgba(0, 168, 63, 0.50);
     color: #00E676;
 }
 
-.zsql-vapor-wrap {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-size: 13px;
-    font-weight: 700;
-}
-
-.zsql-vapor-bar {
-    width: 140px;
-    height: 10px;
-    background-color: rgba(255, 255, 255, 0.14);
+.vapor-bar {
+    width: 110px;
+    height: 9px;
+    background: rgba(255, 255, 255, 0.12);
     border-radius: 999px;
     overflow: hidden;
-    border: 1px solid rgba(255, 255, 255, 0.18);
+    border: 1px solid rgba(255, 255, 255, 0.16);
 }
 
-.zsql-vapor-fill {
+.vapor-fill {
     height: 100%;
     border-radius: 999px;
-    transition: width 0.4s ease;
+    transition: width 0.35s ease, background-color 0.35s ease;
 }
 
-.zsql-alerta-inline {
-    background-color: rgba(255, 152, 0, 0.22);
-    color: #FFB74D;
-    border: 1px solid #FF9800;
-    padding: 3px 9px;
+.alerta-inline {
+    background: rgba(255, 82, 82, 0.22);
+    color: #FF8A80;
+    border: 1px solid #FF5252;
+    padding: 3px 8px;
     border-radius: 5px;
-    font-size: 12px;
+    font-size: 11.5px;
     font-weight: 800;
+    animation: pulse-alerta 1.2s ease-in-out infinite;
 }
 
-/* Cabeçalho compacto de cada coluna de setor */
-.zsql-coluna-header {
-    border-top: 3px solid #4682B4;
-    background-color: rgba(70, 130, 180, 0.14);
-    padding: 6px 10px;
-    border-radius: 5px;
-    margin-bottom: 10px;
-    font-family: "Segoe UI", Arial, sans-serif;
+@keyframes pulse-alerta {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.55; }
 }
 
-.zsql-coluna-header-ativo {
-    border-top-color: #00A83F;
-}
-
-.zsql-setor-nome {
-    color: #5DA9E9;
-    font-size: 14px;
-    font-weight: 800;
-    letter-spacing: 0.7px;
-    text-transform: uppercase;
-    margin-bottom: 4px;
-    text-align: center;
-}
-
-.zsql-setor-badges {
+/* Barra de controlos e filtros */
+.controls-row {
     display: flex;
-    justify-content: center;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding-top: 4px;
+    border-top: 1px solid rgba(148, 163, 184, 0.12);
+}
+
+.control-group {
+    display: flex;
     align-items: center;
     flex-wrap: wrap;
     gap: 5px;
 }
 
-.zsql-badge {
+.control-label {
     font-size: 10.5px;
     font-weight: 700;
-    padding: 1px 7px;
-    border-radius: 999px;
-    letter-spacing: 0.2px;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    color: var(--text-muted);
+    margin-right: 2px;
 }
 
-.zsql-badge-ligada {
-    background-color: rgba(0, 168, 63, 0.22);
+.sep-v {
+    width: 1px;
+    height: 18px;
+    background: rgba(148, 163, 184, 0.22);
+    margin: 0 4px;
+}
+
+.btn-pill {
+    appearance: none;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    background: #232836;
+    color: #cbd5e1;
+    font-family: inherit;
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 3px 9px;
+    border-radius: 5px;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s, color 0.15s;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+}
+
+.btn-pill:hover {
+    background: #2d374b;
+    border-color: #3b82f6;
+    color: #ffffff;
+}
+
+.btn-pill.active {
+    background: #1f538d;
+    border-color: #60a5fa;
+    color: #ffffff;
+}
+
+.btn-pill.sound-on {
+    background: rgba(0, 168, 63, 0.25);
+    border-color: #00E676;
+    color: #00E676;
+}
+
+.btn-pill.btn-hidden-count {
+    background: rgba(255, 193, 7, 0.18);
+    border-color: rgba(255, 193, 7, 0.55);
+    color: #FFD54F;
+}
+
+.btn-pill.btn-reset:hover {
+    background: rgba(239, 68, 68, 0.22);
+    border-color: #ef4444;
+    color: #fca5a5;
+}
+
+/* Popover de máquinas ocultas */
+.hidden-menu-wrap {
+    position: relative;
+}
+
+.hidden-popover {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    min-width: 240px;
+    max-height: 300px;
+    overflow-y: auto;
+    background: #1a1f2c;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    border-radius: 7px;
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
+    padding: 8px;
+    z-index: 100;
+    display: none;
+}
+
+.hidden-popover.open {
+    display: block;
+}
+
+.hidden-popover-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 11px;
+    font-weight: 800;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    padding-bottom: 6px;
+    margin-bottom: 6px;
+    border-bottom: 1px solid var(--border-subtle);
+}
+
+.hidden-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 6px;
+    border-radius: 4px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.hidden-item:hover {
+    background: rgba(255, 255, 255, 0.06);
+}
+
+/* ==========================================================================
+   ÁREA PRINCIPAL: 3 COLUNAS ARRASTÁVEIS COM SCROLL INDEPENDENTE
+   ========================================================================== */
+.workspace {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    padding: 8px 10px 6px 10px;
+    gap: 6px;
+}
+
+.columns-container {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    align-items: stretch;
+    width: 100%;
+    overflow: hidden;
+}
+
+.sector-col {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    background: rgba(255, 255, 255, 0.02);
+    border: 1px solid rgba(148, 163, 184, 0.14);
+    border-radius: 6px;
+    overflow: hidden;
+    transition: background 0.15s;
+}
+
+.sector-col.minimized {
+    flex: 0 0 42px !important;
+    width: 42px !important;
+    min-width: 42px !important;
+    max-width: 42px !important;
+    cursor: pointer;
+    background: rgba(70, 130, 180, 0.10);
+    border-color: rgba(70, 130, 180, 0.35);
+    align-items: center;
+    padding: 8px 4px;
+    gap: 10px;
+}
+
+.sector-col.minimized:hover {
+    background: rgba(70, 130, 180, 0.20);
+}
+
+.sector-min-strip {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 12px;
+    width: 100%;
+    height: 100%;
+}
+
+.sector-min-title {
+    writing-mode: vertical-rl;
+    transform: rotate(180deg);
+    font-size: 13px;
+    font-weight: 800;
+    letter-spacing: 1px;
+    text-transform: uppercase;
+    color: #5DA9E9;
+}
+
+.sector-min-count {
+    font-size: 11px;
+    font-weight: 800;
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: rgba(0, 168, 63, 0.22);
     color: #00E676;
     border: 1px solid rgba(0, 168, 63, 0.55);
 }
 
-.zsql-badge-manut {
-    background-color: rgba(255, 234, 0, 0.18);
-    color: #FFEA00;
-    border: 1px solid rgba(255, 234, 0, 0.50);
-}
-
-.zsql-badge-setup {
-    background-color: rgba(255, 152, 0, 0.20);
-    color: #FFB74D;
-    border: 1px solid rgba(255, 152, 0, 0.55);
-}
-
-.zsql-badge-parada {
-    background-color: rgba(150, 150, 150, 0.18);
-    color: #BDBDBD;
-    border: 1px solid rgba(150, 150, 150, 0.40);
-}
-
-.zsql-badge-piscar {
-    background-color: rgba(255, 215, 0, 0.25);
-    color: #FFD700;
-    border: 1px solid #FFD700;
-}
-
-.zsql-divisor-coluna {
+/* Divisória arrastável entre colunas */
+.splitter {
+    flex: 0 0 10px;
+    cursor: col-resize;
     display: flex;
     align-items: center;
-    gap: 8px;
-    margin: 12px 0 10px 0;
-    color: #9E9E9E;
-    font-family: "Segoe UI", Arial, sans-serif;
-    font-size: 10px;
-    font-weight: 700;
-    letter-spacing: 0.8px;
+    justify-content: center;
+    position: relative;
+    z-index: 10;
+    touch-action: none;
+}
+
+.splitter::before {
+    content: "";
+    width: 3px;
+    height: 46px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.28);
+    transition: background 0.15s, height 0.15s, width 0.15s;
+}
+
+.splitter:hover::before,
+.splitter.dragging::before {
+    background: #3b82f6;
+    height: 75%;
+    width: 4px;
+}
+
+.splitter.disabled {
+    flex: 0 0 6px;
+    cursor: default;
+    pointer-events: none;
+}
+
+.splitter.disabled::before {
+    display: none;
+}
+
+/* Cabeçalho fixo de cada setor */
+.sector-header {
+    flex-shrink: 0;
+    border-top: 3px solid #4682B4;
+    background: rgba(70, 130, 180, 0.14);
+    padding: 6px 8px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.sector-header.ativo {
+    border-top-color: #00A83F;
+}
+
+.sector-header-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-bottom: 4px;
+}
+
+.sector-nome {
+    color: #5DA9E9;
+    font-size: 13.5px;
+    font-weight: 800;
+    letter-spacing: 0.7px;
     text-transform: uppercase;
 }
 
-.zsql-divisor-coluna::before,
-.zsql-divisor-coluna::after {
+.btn-min-sector {
+    appearance: none;
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    background: rgba(15, 17, 23, 0.45);
+    color: #cbd5e1;
+    width: 22px;
+    height: 22px;
+    border-radius: 4px;
+    font-size: 13px;
+    font-weight: 800;
+    line-height: 1;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.btn-min-sector:hover {
+    background: #1f538d;
+    border-color: #60a5fa;
+    color: #ffffff;
+}
+
+.sector-badges {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+
+.badge {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    letter-spacing: 0.2px;
+    white-space: nowrap;
+}
+
+.badge-ligada { background: rgba(0, 168, 63, 0.22); color: #00E676; border: 1px solid rgba(0, 168, 63, 0.55); }
+.badge-manut  { background: rgba(255, 234, 0, 0.18); color: #FFEA00; border: 1px solid rgba(255, 234, 0, 0.50); }
+.badge-setup  { background: rgba(255, 152, 0, 0.20); color: #FFB74D; border: 1px solid rgba(255, 152, 0, 0.55); }
+.badge-parada { background: rgba(150, 150, 150, 0.18); color: #BDBDBD; border: 1px solid rgba(150, 150, 150, 0.40); }
+.badge-piscar { background: rgba(255, 215, 0, 0.25); color: #FFD700; border: 1px solid #FFD700; }
+
+/* Corpo rolável independente de cada coluna */
+.sector-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 8px;
+    scrollbar-width: thin;
+    scrollbar-color: #3b4252 transparent;
+}
+
+.sector-body::-webkit-scrollbar {
+    width: 6px;
+}
+
+.sector-body::-webkit-scrollbar-thumb {
+    background: #3b4252;
+    border-radius: 999px;
+}
+
+/* Grid fluido: 1 ou 2+ cards lado a lado conforme a largura da coluna e densidade */
+.cards-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--card-min-w)), 1fr));
+    gap: var(--card-gap);
+    align-items: start;
+}
+
+.divisor-coluna {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 10px 0 7px 0;
+    color: #9E9E9E;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.7px;
+    text-transform: uppercase;
+}
+
+.divisor-coluna::before,
+.divisor-coluna::after {
     content: "";
     flex: 1;
-    border-top: 1px dashed #555555;
+    border-top: 1px dashed #475569;
 }
 
-.zsql-vazio-ligada {
+.vazio-ligada {
     text-align: center;
-    font-family: "Segoe UI", Arial, sans-serif;
-    font-size: 12px;
-    color: #9E9E9E;
-    padding: 10px;
-    border: 1px dashed #444444;
+    font-size: 11.5px;
+    color: #94a3b8;
+    padding: 8px;
+    border: 1px dashed #334155;
     border-radius: 5px;
-    margin-bottom: 10px;
+    margin-bottom: 6px;
 }
 
-/* Cards de máquina maiores e mais fáceis de ler à distância */
+/* ==========================================================================
+   CARDS DE MÁQUINA (ESTILO ZSQL02 + COMPACTO EM 2 LINHAS + EXPANSÃO AO CLICAR)
+   ========================================================================== */
+@keyframes zsql-blink-header {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.20; }
+}
+
+@keyframes zsql-blink-borda {
+    0%, 100% { box-shadow: 0 0 0 2px #8c8c8c; }
+    50% { box-shadow: 0 0 14px 3px #FFD700; }
+}
+
 .zsql-card {
     border: 1px solid #8c8c8c;
-    border-radius: 5px;
+    border-radius: var(--card-radius);
     overflow: hidden;
-    font-family: "Segoe UI", Arial, sans-serif;
-    margin-bottom: 12px;
-    min-height: 118px;
+    cursor: pointer;
+    transition: transform 0.12s ease, box-shadow 0.15s ease;
+    position: relative;
+}
+
+.zsql-card:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+}
+
+.zsql-card.pinned {
+    outline: 2px solid #38bdf8;
+    outline-offset: -1px;
 }
 
 .zsql-header {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     color: #FFFFFF;
     font-weight: 800;
-    font-size: 16px;
-    padding: 9px 12px;
-    letter-spacing: 0.2px;
+    font-size: var(--header-font);
+    padding: var(--header-pad);
+    letter-spacing: 0.15px;
+}
+
+.zsql-header-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    display: flex;
+    align-items: center;
+    gap: 4px;
 }
 
 .zsql-header-pill {
-    font-size: 11px;
+    font-size: var(--pill-font);
     font-weight: 800;
-    padding: 2px 9px;
+    padding: var(--pill-pad);
     border-radius: 999px;
     text-transform: uppercase;
-    letter-spacing: 0.4px;
+    letter-spacing: 0.3px;
     white-space: nowrap;
+    flex-shrink: 0;
 }
 
-.hpill-ligada {
-    background-color: #00E676;
-    color: #003314;
-}
+.hpill-ligada   { background: #00E676; color: #003314; }
+.hpill-arranque { background: #FFEA00; color: #004D1A; box-shadow: 0 0 6px rgba(255, 234, 0, 0.75); }
+.hpill-parando  { background: #FF5252; color: #FFFFFF; border: 1px solid #FFD700; }
+.hpill-parada   { background: rgba(255, 255, 255, 0.22); color: #F0F0F0; }
+.hpill-manut    { background: #FFEA00; color: #4D3800; }
+.hpill-setup    { background: #FF9800; color: #FFFFFF; }
 
-.hpill-arranque {
-    background-color: #FFEA00;
-    color: #004D1A;
-    box-shadow: 0 0 6px rgba(255, 234, 0, 0.75);
-}
-
-.hpill-parando {
-    background-color: #FF5252;
-    color: #FFFFFF;
-    border: 1px solid #FFD700;
-}
-
-.hpill-parada {
-    background-color: rgba(255, 255, 255, 0.22);
-    color: #F0F0F0;
-}
-
-.hpill-manut {
-    background-color: #FFEA00;
-    color: #4D3800;
-}
-
-.hpill-setup {
-    background-color: #FF9800;
-    color: #FFFFFF;
-}
-
-.zsql-faixa-amarela {
-    height: 6px;
-    width: 100%;
-    background-color: #FFEA00;
-}
-
-.zsql-faixa-laranja {
-    height: 6px;
-    width: 100%;
-    background-color: #FF9800;
-}
+.zsql-faixa-amarela { height: var(--faixa-h); width: 100%; background: #FFEA00; }
+.zsql-faixa-laranja { height: var(--faixa-h); width: 100%; background: #FF9800; }
 
 .zsql-body {
-    padding: 12px 14px 13px 14px;
+    padding: var(--body-pad);
     color: #0D2359;
-    text-align: center;
 }
 
-.zsql-meta {
+.zsql-main-line {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    font-size: 13px;
-    font-weight: 700;
-    margin-bottom: 8px;
+    gap: 6px;
 }
 
 .zsql-energia {
-    font-size: 12px;
+    font-size: var(--energia-font);
     font-weight: 800;
     text-transform: uppercase;
-    padding: 2px 8px;
+    padding: 1px 6px;
     border-radius: 4px;
-    background-color: rgba(13, 35, 89, 0.12);
+    background: rgba(13, 35, 89, 0.12);
+    white-space: nowrap;
 }
 
 .zsql-tempo {
-    font-size: 15px;
+    font-size: var(--tempo-font);
     font-weight: 800;
     color: #1F356B;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
 }
 
-/* LIGADA / ARRANQUE (VERDE) */
+.zsql-sub-meta {
+    display: none;
+    margin-top: 4px;
+    font-size: 11px;
+    font-weight: 700;
+    color: #334155;
+    justify-content: space-between;
+}
+
+body.density-grande .zsql-sub-meta {
+    display: flex;
+}
+
+/* Faixa expandida ao clicar no card */
+.zsql-details {
+    margin-top: 6px;
+    padding-top: 6px;
+    border-top: 1px dashed rgba(13, 35, 89, 0.25);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #1e293b;
+}
+
+.zsql-details-info {
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.zsql-details-actions {
+    display: flex;
+    gap: 6px;
+}
+
+.card-action-btn {
+    flex: 1;
+    appearance: none;
+    border: 1px solid rgba(15, 23, 42, 0.28);
+    background: rgba(15, 23, 42, 0.10);
+    color: #0f172a;
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 800;
+    padding: 3px 6px;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+}
+
+.card-action-btn:hover {
+    background: #1f538d;
+    border-color: #1f538d;
+    color: #ffffff;
+}
+
+.card-action-btn.pinned-active {
+    background: #0284c7;
+    border-color: #0369a1;
+    color: #ffffff;
+}
+
+/* Cores ZSQL02 */
 .zsql-verde {
-    background-color: #EAF8FC;
+    background: #EAF8FC;
     border: 2px solid #009938;
-    box-shadow: 0 3px 12px rgba(0, 153, 56, 0.24);
+    box-shadow: 0 2px 8px rgba(0, 153, 56, 0.22);
 }
-.zsql-verde .zsql-header {
-    background-color: #007A00;
-}
+.zsql-verde .zsql-header { background: #007A00; }
 
-/* PARADA / PARANDO (VERMELHO) */
 .zsql-vermelho {
-    background-color: #D9D9D9;
-    opacity: 0.76;
+    background: #D9D9D9;
+    opacity: 0.85;
 }
-.zsql-vermelho .zsql-header {
-    background-color: #800000;
-}
+.zsql-vermelho .zsql-header { background: #800000; }
 
-/* SETUP (LARANJA) */
 .zsql-setup {
-    background-color: #FFF3E0;
+    background: #FFF3E0;
     border: 1.5px solid #FF9800;
 }
-.zsql-setup .zsql-header {
-    background-color: #800000;
-}
+.zsql-setup .zsql-header { background: #800000; }
 
-/* MANUTENÇÃO (AMARELO) */
 .zsql-manutencao {
-    background-color: #FFFDE7;
+    background: #FFFDE7;
     border: 1.5px solid #E6C200;
 }
-.zsql-manutencao .zsql-header {
-    background-color: #800000;
-}
+.zsql-manutencao .zsql-header { background: #800000; }
 
 .piscando {
     opacity: 1 !important;
@@ -597,289 +960,1406 @@ st.markdown("""
 .piscando .zsql-header {
     animation: zsql-blink-header 1s linear infinite;
 }
+
+/* ==========================================================================
+   LISTA ULTRA-COMPACTA E RECOLHÍVEL DE PARADAS FIXAS
+   ========================================================================== */
+.paradas-box {
+    margin-top: 10px;
+    border: 1px solid rgba(148, 163, 184, 0.20);
+    border-radius: 5px;
+    background: rgba(15, 17, 23, 0.45);
+    overflow: hidden;
+}
+
+.paradas-toggle {
+    width: 100%;
+    appearance: none;
+    border: none;
+    background: rgba(128, 0, 0, 0.28);
+    color: #e2e8f0;
+    font-family: inherit;
+    font-size: 11.5px;
+    font-weight: 800;
+    padding: 6px 10px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    cursor: pointer;
+    transition: background 0.15s;
+}
+
+.paradas-toggle:hover {
+    background: rgba(128, 0, 0, 0.45);
+}
+
+.paradas-list {
+    display: flex;
+    flex-direction: column;
+}
+
+.parada-row-wrap {
+    border-top: 1px solid rgba(148, 163, 184, 0.12);
+    cursor: pointer;
+}
+
+.parada-row-wrap.pinned {
+    border-left: 3px solid #38bdf8;
+    background: rgba(56, 189, 248, 0.08);
+}
+
+.parada-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 9px;
+    font-size: 12px;
+    color: #cbd5e1;
+    transition: background 0.12s;
+}
+
+.parada-row:hover {
+    background: rgba(255, 255, 255, 0.06);
+}
+
+.parada-name {
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.parada-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #b91c1c;
+    flex-shrink: 0;
+}
+
+.parada-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
+.parada-energia {
+    font-size: 9.5px;
+    font-weight: 800;
+    padding: 1px 5px;
+    border-radius: 3px;
+    background: rgba(148, 163, 184, 0.16);
+    color: #94a3b8;
+    text-transform: uppercase;
+}
+
+.parada-tempo {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #94a3b8;
+    font-variant-numeric: tabular-nums;
+}
+
+.parada-details {
+    padding: 6px 9px 7px 9px;
+    background: rgba(0, 0, 0, 0.25);
+    border-top: 1px dashed rgba(148, 163, 184, 0.18);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 11px;
+    color: #cbd5e1;
+}
+
+.parada-details .card-action-btn {
+    border-color: rgba(148, 163, 184, 0.30);
+    background: rgba(255, 255, 255, 0.08);
+    color: #f1f5f9;
+}
+
+.parada-details .card-action-btn:hover {
+    background: #1f538d;
+    border-color: #60a5fa;
+}
+
+/* Secção Outros (se existir máquina não mapeada) */
+.outros-bar {
+    flex-shrink: 0;
+    max-height: 150px;
+    overflow-y: auto;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    border-radius: 6px;
+    padding: 6px 8px;
+    background: rgba(255, 255, 255, 0.02);
+}
+
+/* ==========================================================================
+   RODAPÉ FIXO (RELÓGIO ZSQL02 + ESTADO DO PULSO)
+   ========================================================================== */
+.footer-zsql {
+    flex-shrink: 0;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    background: #0B0B0B;
+    color: #FFFFFF;
+    padding: 6px 14px;
+    font-size: 12px;
+    font-weight: 700;
+    border-top: 1px solid #262a34;
+}
+
+.footer-left {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px;
+    color: #cbd5e1;
+}
+
+.footer-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.led-online {
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    background: radial-gradient(circle at 35% 35%, #9cff9c, #00c800 60%, #006600);
+    box-shadow: 0 0 6px #00e600;
+    display: inline-block;
+}
+
+.led-online.warn {
+    background: radial-gradient(circle at 35% 35%, #ffe082, #ff9800 60%, #b26a00);
+    box-shadow: 0 0 6px #ff9800;
+}
+
+/* Toast de alertas */
+.toast {
+    position: fixed;
+    bottom: 48px;
+    right: 16px;
+    background: #1e293b;
+    color: #f8fafc;
+    border: 1px solid #38bdf8;
+    border-left: 4px solid #00E676;
+    border-radius: 6px;
+    padding: 9px 13px;
+    font-size: 12.5px;
+    font-weight: 700;
+    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.5);
+    z-index: 200;
+    opacity: 0;
+    transform: translateY(10px);
+    pointer-events: none;
+    transition: opacity 0.2s, transform 0.2s;
+}
+
+.toast.show {
+    opacity: 1;
+    transform: translateY(0);
+}
+
+.toast.warn {
+    border-left-color: #FF5252;
+}
+
+/* ==========================================================================
+   RESPONSIVO TELEMÓVEL (1 COLUNA, SCROLL NORMAL, SEM DIVISÓRIAS)
+   ========================================================================== */
+@media (max-width: 820px) {
+    html, body, #app {
+        overflow-y: auto;
+        height: auto;
+        min-height: 100dvh;
+        -webkit-overflow-scrolling: touch;
+    }
+
+    .topbar {
+        position: sticky;
+        top: 0;
+    }
+
+    .workspace {
+        overflow: visible;
+        height: auto;
+        padding: 8px;
+    }
+
+    .columns-container {
+        flex-direction: column;
+        overflow: visible;
+        gap: 10px;
+    }
+
+    .sector-col {
+        flex: none !important;
+        width: 100% !important;
+        overflow: visible;
+    }
+
+    .sector-col.minimized {
+        flex: none !important;
+        width: 100% !important;
+        min-width: 100% !important;
+        max-width: 100% !important;
+        flex-direction: row;
+        padding: 8px 12px;
+    }
+
+    .sector-min-strip {
+        flex-direction: row;
+        justify-content: space-between;
+        height: auto;
+    }
+
+    .sector-min-title {
+        writing-mode: horizontal-tb;
+        transform: none;
+    }
+
+    .sector-body {
+        overflow: visible;
+        flex: none;
+    }
+
+    .splitter {
+        display: none !important;
+    }
+
+    .sep-v {
+        display: none;
+    }
+}
 </style>
-""", unsafe_allow_html=True)
-
-@st.cache_data(ttl=2, show_spinner=False)
-def buscar_dados_firebase():
-    resp = requests.get(CAMINHO_FIREBASE, timeout=5)
-    resp.raise_for_status()
-    return resp.json()
-
-def calcular_offset_zsql_ms(dados):
-    """Calcula a diferença exata (ms) entre o relógio do zsql02 e o relógio UTC."""
-    try:
-        relogio_zsql = dados.get("relogio_zsql")
-        firebase_ts = dados.get("firebase_ts")
-        if relogio_zsql and isinstance(firebase_ts, (int, float)):
-            dt_zsql = datetime.strptime(relogio_zsql, "%Y-%m-%d %H:%M:%S").replace(tzinfo=TZ_LISBOA)
-            return int(dt_zsql.timestamp() * 1000) - int(firebase_ts)
-    except Exception:
-        pass
-    return 0
-
-def obter_agora_zsql(offset_ms):
-    agora_ms = int(time.time() * 1000) + offset_ms
-    return datetime.fromtimestamp(agora_ms / 1000.0, TZ_LISBOA).replace(tzinfo=None)
-
-def render_barra_relogio_zsql():
-    """Barra inferior estilo zsql02 com relógio em tempo real (JS) sincronizado com o servidor."""
-    try:
-        dados_ini = buscar_dados_firebase() or {}
-    except Exception:
-        dados_ini = {}
-
-    offset_ms = calcular_offset_zsql_ms(dados_ini)
-    fonte = dados_ini.get("relogio_fonte", "lisboa")
-    server_zsql_ms = int(time.time() * 1000) + offset_ms
-
-    html_relogio = f"""
-    <div style="
-        display:flex;
-        justify-content:space-between;
-        align-items:center;
-        background:#0B0B0B;
-        color:#FFFFFF;
-        padding:7px 14px;
-        border-radius:4px;
-        font-family:'Segoe UI', Arial, sans-serif;
-        font-size:13px;
-        font-weight:700;
-        border:1px solid #2a2a2a;
-        box-sizing:border-box;
-    ">
-        <span>ZSQL02 | SINCRONIZAÇÃO: {fonte.upper()}</span>
-        <div style="display:flex; align-items:center; gap:10px;">
-            <span id="relogio-zsql">--</span>
-            <span style="
-                width:12px;
-                height:12px;
-                border-radius:50%;
-                background:radial-gradient(circle at 35% 35%, #9cff9c, #00c800 60%, #006600);
-                display:inline-block;
-                box-shadow:0 0 6px #00e600;
-            "></span>
+</head>
+<body class="density-compacto">
+<div id="app">
+    <header class="topbar">
+        <div class="topbar-row">
+            <div class="brand-group">
+                <div class="brand-title">🔥 Central de Comando: Caldeira Biomassa</div>
+            </div>
+            <div class="stats-group">
+                <div class="stat-chip stat-chip-verde" id="stat-ligadas">🟢 Ligadas: -- / --</div>
+                <div class="stat-chip" title="Carga real total de vapor da fábrica (ignora filtros visuais)">
+                    <span id="stat-vapor-txt">Vapor: 0 Pts</span>
+                    <div class="vapor-bar"><div class="vapor-fill" id="stat-vapor-fill" style="width:0%; background:#00E676;"></div></div>
+                </div>
+                <span class="alerta-inline" id="alerta-vapor" style="display:none;">⚠️ CARGA ALTA — PREPARE A FORNALHA</span>
+            </div>
         </div>
-    </div>
-    <script>
-        const baseZsqlMs = {server_zsql_ms};
-        const inicioLocal = performance.now();
-        const fmt = new Intl.DateTimeFormat('en-GB', {{
-            timeZone: 'Europe/Lisbon',
-            day: '2-digit', month: '2-digit', year: 'numeric',
-            hour: '2-digit', minute: '2-digit', second: '2-digit',
-            hourCycle: 'h23'
-        }});
 
-        function atualizarRelogio() {{
-            const agoraMs = baseZsqlMs + (performance.now() - inicioLocal);
-            const partes = Object.fromEntries(
-                fmt.formatToParts(new Date(agoraMs)).map(p => [p.type, p.value])
+        <div class="controls-row">
+            <div class="control-group">
+                <span class="control-label">Estado:</span>
+                <button class="btn-pill" data-filter-estado="todas">Todas</button>
+                <button class="btn-pill" data-filter-estado="ligadas">🟢 Só Ligadas</button>
+                <button class="btn-pill" data-filter-estado="piscando">🔔 A Piscar</button>
+                <button class="btn-pill" data-filter-estado="atencao">🟡 Manut./Setup</button>
+
+                <span class="sep-v"></span>
+                <span class="control-label">Energia:</span>
+                <button class="btn-pill" data-filter-energia="todas">Todas</button>
+                <button class="btn-pill" data-filter-energia="VAPOR">Vapor</button>
+                <button class="btn-pill" data-filter-energia="GAS">Gás</button>
+                <button class="btn-pill" data-filter-energia="TERMOFLUIDO">Termofluido</button>
+            </div>
+
+            <div class="control-group">
+                <span class="control-label">Vista:</span>
+                <button class="btn-pill" data-density="compacto">Compacto</button>
+                <button class="btn-pill" data-density="normal">Normal</button>
+                <button class="btn-pill" data-density="grande">Grande</button>
+
+                <span class="sep-v"></span>
+                <div class="hidden-menu-wrap" id="hidden-menu-wrap" style="display:none;">
+                    <button class="btn-pill btn-hidden-count" id="btn-hidden-menu">👁️ Ocultas (0)</button>
+                    <div class="hidden-popover" id="hidden-popover"></div>
+                </div>
+
+                <button class="btn-pill" id="btn-sound" title="Ativar/desativar alertas sonoros (Arranque e Vapor > 20 Pts)">🔇 Som OFF</button>
+                <button class="btn-pill btn-reset" id="btn-reset" title="Restaurar colunas, densidade e filtros padrão">↺ Resetar layout</button>
+            </div>
+        </div>
+    </header>
+
+    <main class="workspace">
+        <div class="columns-container" id="columns-container"></div>
+        <div class="outros-bar" id="outros-bar" style="display:none;"></div>
+    </main>
+
+    <footer class="footer-zsql">
+        <div class="footer-left">
+            <span id="footer-sync">ZSQL02 | SINCRONIZAÇÃO: LISBOA</span>
+            <span id="footer-pulso">🟢 Último pulso: -- | A piscar: 0</span>
+        </div>
+        <div class="footer-right">
+            <span id="relogio-zsql">--</span>
+            <span class="led-online" id="led-online"></span>
+        </div>
+    </footer>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const CFG = __CONFIG_JSON__;
+const STORAGE_KEY = "painel_biomassa_layout_v1";
+
+// ============================================================================
+// NORMALIZAÇÃO E MAPAS ESTÁTICOS
+// ============================================================================
+function normalizarTexto(texto) {
+    return String(texto || "")
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .trim()
+        .toUpperCase()
+        .replace(/\s+/g, " ");
+}
+
+function escapeHtml(str) {
+    return String(str || "")
+        .replace(/&/g, "&")
+        .replace(/</g, "<")
+        .replace(/>/g, ">")
+        .replace(/"/g, """);
+}
+
+const OCULTAS_SET = new Set((CFG.maquinasOcultas || []).map(normalizarTexto));
+const TERMOS_OCULTOS = (CFG.termosOcultos || []).map(normalizarTexto).filter(Boolean);
+
+const MAPA_NOMES = {};
+Object.entries(CFG.nomesCompletos || {}).forEach(([k, v]) => {
+    MAPA_NOMES[normalizarTexto(k)] = v;
+});
+
+const MAPA_SETOR = {};
+Object.entries(CFG.setoresMaquinas || {}).forEach(([setor, lista]) => {
+    lista.forEach(item => {
+        MAPA_SETOR[normalizarTexto(item)] = setor;
+    });
+});
+
+const MAPA_PESO_VAPOR = {};
+Object.entries(CFG.pesoVapor || {}).forEach(([k, v]) => {
+    MAPA_PESO_VAPOR[normalizarTexto(k)] = v;
+});
+
+function obterEstadoBase(m) {
+    return normalizarTexto(m.estado_base || "VERMELHO");
+}
+
+function obterNomeCompleto(m) {
+    const cod = normalizarTexto(m.codigo);
+    const maq = normalizarTexto(m.maquina);
+    if (MAPA_NOMES[cod]) return MAPA_NOMES[cod];
+    if (MAPA_NOMES[maq]) return MAPA_NOMES[maq];
+    return String(m.maquina || m.codigo || "--").trim();
+}
+
+function obterIdMaquina(m) {
+    return normalizarTexto(m.codigo || m.maquina || obterNomeCompleto(m));
+}
+
+function deveOcultarCodigo(m) {
+    const cod = normalizarTexto(m.codigo);
+    const maq = normalizarTexto(m.maquina);
+    const comp = normalizarTexto(obterNomeCompleto(m));
+    if (OCULTAS_SET.has(cod) || OCULTAS_SET.has(maq) || OCULTAS_SET.has(comp)) {
+        return true;
+    }
+    for (const termo of TERMOS_OCULTOS) {
+        if (cod.includes(termo) || maq.includes(termo) || comp.includes(termo)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function identificarSetor(m) {
+    const cod = normalizarTexto(m.codigo);
+    const maq = normalizarTexto(m.maquina);
+    const comp = normalizarTexto(obterNomeCompleto(m));
+    return MAPA_SETOR[cod] || MAPA_SETOR[maq] || MAPA_SETOR[comp] || "Outros";
+}
+
+function obterPesoVapor(m) {
+    const candidatos = [obterNomeCompleto(m), m.maquina, m.codigo];
+    for (const c of candidatos) {
+        const chave = normalizarTexto(c);
+        if (chave in MAPA_PESO_VAPOR) return MAPA_PESO_VAPOR[chave];
+    }
+    return 2;
+}
+
+// ============================================================================
+// RELÓGIO SINCRONIZADO COM LISBOA / ZSQL02
+// ============================================================================
+const fmtLisbonParts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Europe/Lisbon",
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit",
+    hourCycle: "h23"
+});
+
+function parseLisbonWallToUtcMs(y, mo, d, h, mi, s) {
+    const utcGuess = Date.UTC(y, mo - 1, d, h, mi, s);
+    const parts = Object.fromEntries(
+        fmtLisbonParts.formatToParts(new Date(utcGuess)).map(p => [p.type, p.value])
+    );
+    const shownAsUtc = Date.UTC(
+        Number(parts.year), Number(parts.month) - 1, Number(parts.day),
+        Number(parts.hour), Number(parts.minute), Number(parts.second)
+    );
+    return utcGuess - (shownAsUtc - utcGuess);
+}
+
+function parseInicioMs(inicioStr) {
+    const m = String(inicioStr || "").match(/^(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}):(\d{2}):(\d{2})$/);
+    if (!m) return null;
+    return parseLisbonWallToUtcMs(
+        Number(m[3]), Number(m[2]), Number(m[1]),
+        Number(m[4]), Number(m[5]), Number(m[6])
+    );
+}
+
+function formatInicioCurto(inicioStr) {
+    const m = String(inicioStr || "").match(/^(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}):(\d{2})/);
+    if (!m) return "--";
+    return `${m[3]}-${m[2]}-${m[1]} ${m[4]}:${m[5]}`;
+}
+
+function calcularOffsetZsqlMs(dados) {
+    try {
+        const rel = dados && dados.relogio_zsql;
+        const fbTs = dados && dados.firebase_ts;
+        if (rel && typeof fbTs === "number") {
+            const m = String(rel).match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})$/);
+            if (m) {
+                const zsqlUtc = parseLisbonWallToUtcMs(
+                    Number(m[1]), Number(m[2]), Number(m[3]),
+                    Number(m[4]), Number(m[5]), Number(m[6])
+                );
+                return zsqlUtc - fbTs;
+            }
+        }
+    } catch (_) {}
+    return 0;
+}
+
+function formatDuracao(totalSeg) {
+    const seg = Math.max(0, Math.floor(totalSeg));
+    const dias = Math.floor(seg / 86400);
+    const restoDia = seg % 86400;
+    const horas = Math.floor(restoDia / 3600);
+    const minutos = Math.floor((restoDia % 3600) / 60);
+    const segundos = restoDia % 60;
+    const hh = String(horas).padStart(2, "0");
+    const mm = String(minutos).padStart(2, "0");
+    const ss = String(segundos).padStart(2, "0");
+    return dias > 0 ? `${dias}d ${hh}h ${mm}m ${ss}s` : `${hh}h ${mm}m ${ss}s`;
+}
+
+// ============================================================================
+// ESTADO PERSISTENTE (localStorage) + ESTADO DE SESSÃO
+// ============================================================================
+function estadoPadrao() {
+    const paradasOpen = {};
+    const minimizedSectors = {};
+    CFG.ordemSetores.forEach(s => {
+        paradasOpen[s] = false;
+        minimizedSectors[s] = false;
+    });
+    return {
+        colWidths: [33.33, 33.34, 33.33],
+        density: "compacto",
+        filterEstado: "todas",
+        filterEnergia: "todas",
+        pinned: [],
+        hiddenUI: [],
+        minimizedSectors,
+        paradasOpen
+    };
+}
+
+function carregarEstadoUI() {
+    const base = estadoPadrao();
+    try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return base;
+        const saved = JSON.parse(raw);
+        if (Array.isArray(saved.colWidths) && saved.colWidths.length === CFG.ordemSetores.length) {
+            base.colWidths = saved.colWidths.map(Number);
+        }
+        if (["compacto", "normal", "grande"].includes(saved.density)) base.density = saved.density;
+        if (["todas", "ligadas", "piscando", "atencao"].includes(saved.filterEstado)) base.filterEstado = saved.filterEstado;
+        if (["todas", "VAPOR", "GAS", "TERMOFLUIDO"].includes(saved.filterEnergia)) base.filterEnergia = saved.filterEnergia;
+        if (Array.isArray(saved.pinned)) base.pinned = saved.pinned;
+        if (Array.isArray(saved.hiddenUI)) base.hiddenUI = saved.hiddenUI;
+        if (saved.minimizedSectors && typeof saved.minimizedSectors === "object") {
+            base.minimizedSectors = { ...base.minimizedSectors, ...saved.minimizedSectors };
+        }
+        if (saved.paradasOpen && typeof saved.paradasOpen === "object") {
+            base.paradasOpen = { ...base.paradasOpen, ...saved.paradasOpen };
+        }
+    } catch (_) {}
+    return base;
+}
+
+let uiState = carregarEstadoUI();
+let expandedCardId = null;
+let soundEnabled = false; // Sempre começa em Mudo (🔇)
+let audioCtx = null;
+let latestData = CFG.initialData || null;
+let offsetZsqlMs = calcularOffsetZsqlMs(latestData);
+let lastPayloadHash = "";
+let prevBlinkingGreen = new Set();
+let prevCargaAlta = false;
+let lastCargaAlertTime = 0;
+let firstPollProcessed = false;
+let toastTimer = null;
+
+function salvarEstadoUI() {
+    try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(uiState));
+    } catch (_) {}
+}
+
+// ============================================================================
+// ALERTAS SONOROS (WEB AUDIO API — ZERO FICHEIROS EXTERNOS)
+// ============================================================================
+function garantirAudioCtx() {
+    if (!audioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) audioCtx = new AC();
+    }
+    if (audioCtx && audioCtx.state === "suspended") {
+        audioCtx.resume();
+    }
+}
+
+function tocarTom(freq, inicioOffset, duracao, tipo = "sine", volume = 0.14) {
+    if (!audioCtx) return;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = tipo;
+    osc.frequency.setValueAtTime(freq, audioCtx.currentTime + inicioOffset);
+    gain.gain.setValueAtTime(0.0001, audioCtx.currentTime + inicioOffset);
+    gain.gain.exponentialRampToValueAtTime(volume, audioCtx.currentTime + inicioOffset + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + inicioOffset + duracao);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start(audioCtx.currentTime + inicioOffset);
+    osc.stop(audioCtx.currentTime + inicioOffset + duracao + 0.02);
+}
+
+function tocarSomArranque() {
+    if (!soundEnabled) return;
+    garantirAudioCtx();
+    tocarTom(660, 0.00, 0.14, "triangle", 0.15);
+    tocarTom(880, 0.16, 0.22, "triangle", 0.16);
+}
+
+function tocarSomCargaAlta() {
+    if (!soundEnabled) return;
+    garantirAudioCtx();
+    tocarTom(520, 0.00, 0.14, "sawtooth", 0.12);
+    tocarTom(520, 0.20, 0.14, "sawtooth", 0.12);
+    tocarTom(740, 0.40, 0.24, "sawtooth", 0.14);
+}
+
+function mostrarToast(msg, isWarn = false) {
+    const el = document.getElementById("toast");
+    el.textContent = msg;
+    el.className = "toast show" + (isWarn ? " warn" : "");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+        el.classList.remove("show");
+    }, 4500);
+}
+
+// ============================================================================
+// ORDENAÇÃO E FILTRAGEM
+// ============================================================================
+function compararMaquinas(a, b) {
+    const pinA = uiState.pinned.includes(obterIdMaquina(a)) ? 0 : 1;
+    const pinB = uiState.pinned.includes(obterIdMaquina(b)) ? 0 : 1;
+    if (pinA !== pinB) return pinA - pinB;
+
+    const mapaPrio = {
+        "VERDE": 0,
+        "AMARELO_MANUTENCAO": 1,
+        "AMARELO_SETUP": 2,
+        "VERMELHO": 3
+    };
+    const pA = mapaPrio[obterEstadoBase(a)] ?? 2;
+    const pB = mapaPrio[obterEstadoBase(b)] ?? 2;
+    if (pA !== pB) return pA - pB;
+
+    const piscA = a.piscando ? 0 : 1;
+    const piscB = b.piscando ? 0 : 1;
+    if (piscA !== piscB) return piscA - piscB;
+
+    return obterNomeCompleto(a).localeCompare(obterNomeCompleto(b), "pt", { numeric: true, sensitivity: "base" });
+}
+
+function passaNosFiltros(m) {
+    const id = obterIdMaquina(m);
+    if (uiState.hiddenUI.includes(id)) return false;
+
+    const estado = obterEstadoBase(m);
+    if (uiState.filterEstado === "ligadas" && estado !== "VERDE") return false;
+    if (uiState.filterEstado === "piscando" && !m.piscando) return false;
+    if (uiState.filterEstado === "atencao" && estado !== "AMARELO_MANUTENCAO" && estado !== "AMARELO_SETUP") return false;
+
+    if (uiState.filterEnergia !== "todas") {
+        const en = normalizarTexto(m.energia || "VAPOR");
+        if (en !== uiState.filterEnergia) return false;
+    }
+
+    return true;
+}
+
+// ============================================================================
+// RENDERIZAÇÃO DE CARDS E PARADAS
+// ============================================================================
+function montarDetalhesHtml(m, isPinned, inicioStr, energia, pesoVapor) {
+    const id = obterIdMaquina(m);
+    const dataCurta = formatInicioCurto(inicioStr);
+    const isVapor = normalizarTexto(energia) === "VAPOR";
+    const pesoTxt = isVapor ? `Vapor: ${pesoVapor} Pts` : `Sem consumo de vapor`;
+    return `
+        <div class="zsql-details" onclick="event.stopPropagation()">
+            <div class="zsql-details-info">
+                <span>📅 ${escapeHtml(dataCurta)}</span>
+                <span>🔥 ${escapeHtml(pesoTxt)}</span>
+            </div>
+            <div class="zsql-details-actions">
+                <button class="card-action-btn ${isPinned ? "pinned-active" : ""}" data-action="pin" data-id="${escapeHtml(id)}">
+                    ${isPinned ? "📌 Fixada" : "📌 Fixar"}
+                </button>
+                <button class="card-action-btn" data-action="hide" data-id="${escapeHtml(id)}">
+                    👁️ Ocultar
+                </button>
+            </div>
+        </div>
+    `;
+}
+
+function montarCardHtml(m, agoraUtcMs) {
+    const id = obterIdMaquina(m);
+    const nome = obterNomeCompleto(m);
+    const estado = obterEstadoBase(m);
+    const piscando = Boolean(m.piscando);
+    const energia = m.energia || "VAPOR";
+    const inicioStr = m.inicio || "";
+    const inicioMs = parseInicioMs(inicioStr);
+    const tempoStr = inicioMs !== null ? formatDuracao((agoraUtcMs - inicioMs) / 1000) : "Desconhecido";
+    const dataCurta = formatInicioCurto(inicioStr);
+    const peso = obterPesoVapor(m);
+    const isPinned = uiState.pinned.includes(id);
+    const isExpanded = expandedCardId === id;
+
+    let classeCor = "zsql-setup";
+    let faixaHtml = '<div class="zsql-faixa-laranja"></div>';
+    let pillHtml = '<span class="zsql-header-pill hpill-setup">Setup</span>';
+
+    if (estado === "VERDE") {
+        classeCor = "zsql-verde";
+        faixaHtml = "";
+        pillHtml = piscando
+            ? '<span class="zsql-header-pill hpill-arranque">▲ Arranque</span>'
+            : '<span class="zsql-header-pill hpill-ligada">● Ligada</span>';
+    } else if (estado === "VERMELHO") {
+        classeCor = "zsql-vermelho";
+        faixaHtml = "";
+        pillHtml = piscando
+            ? '<span class="zsql-header-pill hpill-parando">▼ Parando</span>'
+            : '<span class="zsql-header-pill hpill-parada">Parada</span>';
+    } else if (estado === "AMARELO_MANUTENCAO") {
+        classeCor = "zsql-manutencao";
+        faixaHtml = '<div class="zsql-faixa-amarela"></div>';
+        pillHtml = '<span class="zsql-header-pill hpill-manut">Manutenção</span>';
+    }
+
+    const tooltip = `${nome} | Início: ${dataCurta} | Energia: ${energia}` +
+        (normalizarTexto(energia) === "VAPOR" ? ` | Peso Vapor: ${peso} Pts` : "");
+
+    return `
+        <div class="zsql-card ${classeCor} ${piscando ? "piscando" : ""} ${isPinned ? "pinned" : ""}"
+             data-card-id="${escapeHtml(id)}" title="${escapeHtml(tooltip)}">
+            <div class="zsql-header">
+                <span class="zsql-header-name">${isPinned ? "📌 " : ""}${escapeHtml(nome)}</span>
+                ${pillHtml}
+            </div>
+            ${faixaHtml}
+            <div class="zsql-body">
+                <div class="zsql-main-line">
+                    <span class="zsql-energia">${escapeHtml(energia)}</span>
+                    <span class="zsql-tempo" data-timer-ms="${inicioMs !== null ? inicioMs : ""}">⏱️ ${tempoStr}</span>
+                </div>
+                <div class="zsql-sub-meta">
+                    <span>📅 ${escapeHtml(dataCurta)}</span>
+                    <span>${normalizarTexto(energia) === "VAPOR" ? `🔥 ${peso} Pts` : ""}</span>
+                </div>
+                ${isExpanded ? montarDetalhesHtml(m, isPinned, inicioStr, energia, peso) : ""}
+            </div>
+        </div>
+    `;
+}
+
+function montarLinhaParadaHtml(m, agoraUtcMs) {
+    const id = obterIdMaquina(m);
+    const nome = obterNomeCompleto(m);
+    const energia = m.energia || "VAPOR";
+    const inicioStr = m.inicio || "";
+    const inicioMs = parseInicioMs(inicioStr);
+    const tempoStr = inicioMs !== null ? formatDuracao((agoraUtcMs - inicioMs) / 1000) : "--";
+    const dataCurta = formatInicioCurto(inicioStr);
+    const peso = obterPesoVapor(m);
+    const isPinned = uiState.pinned.includes(id);
+    const isExpanded = expandedCardId === id;
+
+    const tooltip = `${nome} (Parada) | Desde: ${dataCurta} | Energia: ${energia}` +
+        (normalizarTexto(energia) === "VAPOR" ? ` | Peso Vapor: ${peso} Pts` : "");
+
+    const detalhes = isExpanded ? `
+        <div class="parada-details" onclick="event.stopPropagation()">
+            <div class="zsql-details-info">
+                <span>📅 Desde: ${escapeHtml(dataCurta)}</span>
+                <span>🔥 ${normalizarTexto(energia) === "VAPOR" ? `Vapor: ${peso} Pts` : "Sem consumo de vapor"}</span>
+            </div>
+            <div class="zsql-details-actions">
+                <button class="card-action-btn ${isPinned ? "pinned-active" : ""}" data-action="pin" data-id="${escapeHtml(id)}">
+                    ${isPinned ? "📌 Fixada" : "📌 Fixar"}
+                </button>
+                <button class="card-action-btn" data-action="hide" data-id="${escapeHtml(id)}">
+                    👁️ Ocultar
+                </button>
+            </div>
+        </div>
+    ` : "";
+
+    return `
+        <div class="parada-row-wrap ${isPinned ? "pinned" : ""}" data-card-id="${escapeHtml(id)}" title="${escapeHtml(tooltip)}">
+            <div class="parada-row">
+                <span class="parada-name">
+                    <span class="parada-dot"></span>
+                    ${isPinned ? "📌 " : ""}${escapeHtml(nome)}
+                </span>
+                <span class="parada-right">
+                    <span class="parada-energia">${escapeHtml(energia)}</span>
+                    <span class="parada-tempo" data-timer-ms="${inicioMs !== null ? inicioMs : ""}" data-timer-plain="1">${tempoStr}</span>
+                </span>
+            </div>
+            ${detalhes}
+        </div>
+    `;
+}
+
+// ============================================================================
+// RENDERIZAÇÃO GERAL DO PAINEL (COM PRESERVAÇÃO DE SCROLL)
+// ============================================================================
+function aplicarEstiloBotoes() {
+    document.body.className = `density-${uiState.density}`;
+
+    document.querySelectorAll("[data-filter-estado]").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.filterEstado === uiState.filterEstado);
+    });
+    document.querySelectorAll("[data-filter-energia]").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.filterEnergia === uiState.filterEnergia);
+    });
+    document.querySelectorAll("[data-density]").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.density === uiState.density);
+    });
+
+    const btnSound = document.getElementById("btn-sound");
+    btnSound.textContent = soundEnabled ? "🔊 Som ON" : "🔇 Som OFF";
+    btnSound.classList.toggle("sound-on", soundEnabled);
+}
+
+function atualizarMenuOcultas(todasMaquinas) {
+    const wrap = document.getElementById("hidden-menu-wrap");
+    const btn = document.getElementById("btn-hidden-menu");
+    const pop = document.getElementById("hidden-popover");
+
+    const mapNomes = {};
+    todasMaquinas.forEach(m => { mapNomes[obterIdMaquina(m)] = obterNomeCompleto(m); });
+
+    const listaOcultas = uiState.hiddenUI.filter(id => id in mapNomes);
+    if (listaOcultas.length === 0) {
+        wrap.style.display = "none";
+        pop.classList.remove("open");
+        return;
+    }
+
+    wrap.style.display = "block";
+    btn.textContent = `👁️ Ocultas (${listaOcultas.length})`;
+
+    pop.innerHTML = `
+        <div class="hidden-popover-header">
+            <span>Ocultas no ecrã</span>
+            <button class="btn-pill" id="btn-restore-all" style="padding:1px 6px; font-size:10.5px;">Restaurar todas</button>
+        </div>
+        ${listaOcultas.map(id => `
+            <div class="hidden-item">
+                <span>${escapeHtml(mapNomes[id])}</span>
+                <button class="btn-pill" data-restore-id="${escapeHtml(id)}" style="padding:2px 7px; font-size:10.5px;">Mostrar</button>
+            </div>
+        `).join("")}
+    `;
+}
+
+function calcularFlexColunas() {
+    const setores = CFG.ordemSetores;
+    let somaAtivas = 0;
+    setores.forEach((s, i) => {
+        if (!uiState.minimizedSectors[s]) somaAtivas += uiState.colWidths[i];
+    });
+    return setores.map((s, i) => {
+        if (uiState.minimizedSectors[s]) return 0;
+        return somaAtivas > 0 ? (uiState.colWidths[i] / somaAtivas) * 100 : 33.33;
+    });
+}
+
+function aplicarLargurasNoDom() {
+    const flexes = calcularFlexColunas();
+    CFG.ordemSetores.forEach((s, i) => {
+        const col = document.querySelector(`.sector-col[data-sector="${CSS.escape(s)}"]`);
+        if (col && !uiState.minimizedSectors[s]) {
+            col.style.flex = `1 1 ${flexes[i].toFixed(2)}%`;
+        }
+    });
+}
+
+function renderizarPainel() {
+    aplicarEstiloBotoes();
+
+    const container = document.getElementById("columns-container");
+    const outrosBar = document.getElementById("outros-bar");
+
+    if (!latestData || !latestData.maquinas) {
+        container.innerHTML = `<div class="vazio-ligada" style="width:100%; margin:auto;">Aguardando dados do monitor local...</div>`;
+        return;
+    }
+
+    // Guarda o scroll de cada coluna antes de atualizar o HTML
+    const scrolls = {};
+    document.querySelectorAll(".sector-body[data-sector-body]").forEach(el => {
+        scrolls[el.dataset.sectorBody] = el.scrollTop;
+    });
+
+    const agoraUtcMs = Date.now() + offsetZsqlMs;
+
+    let maquinas = Array.isArray(latestData.maquinas)
+        ? latestData.maquinas
+        : Object.values(latestData.maquinas);
+
+    // 1. Remove máquinas ocultas no código (regras fixas)
+    maquinas = maquinas.filter(m => !deveOcultarCodigo(m));
+
+    // 2. MÉTRICAS REAIS DA FÁBRICA (IGNORA FILTROS VISUAIS E OCULTAS NA UI)
+    const totalLigadasReal = maquinas.filter(m => obterEstadoBase(m) === "VERDE").length;
+    const cargaVaporReal = maquinas.reduce((acc, m) => {
+        if (obterEstadoBase(m) === "VERDE" && normalizarTexto(m.energia) === "VAPOR") {
+            return acc + obterPesoVapor(m);
+        }
+        return acc;
+    }, 0);
+    const qtdPiscandoReal = maquinas.filter(m => Boolean(m.piscando)).length;
+
+    document.getElementById("stat-ligadas").textContent = `🟢 Ligadas: ${totalLigadasReal} / ${maquinas.length}`;
+    document.getElementById("stat-vapor-txt").textContent = `Vapor: ${cargaVaporReal} Pts`;
+    const pctVapor = Math.min(Math.round((cargaVaporReal / 30) * 100), 100);
+    const corBarra = cargaVaporReal > 20 ? "#FF5252" : (cargaVaporReal >= 14 ? "#FFB74D" : "#00E676");
+    const fillEl = document.getElementById("stat-vapor-fill");
+    fillEl.style.width = `${pctVapor}%`;
+    fillEl.style.backgroundColor = corBarra;
+    document.getElementById("alerta-vapor").style.display = cargaVaporReal > 20 ? "inline-flex" : "none";
+
+    const fonte = String(latestData.relogio_fonte || "lisboa").toUpperCase();
+    document.getElementById("footer-sync").textContent = `ZSQL02 | SINCRONIZAÇÃO: ${fonte}`;
+    document.getElementById("footer-pulso").textContent =
+        `🟢 Último pulso: ${latestData.atualizado_em || "--"} | A piscar: ${qtdPiscandoReal}`;
+
+    atualizarMenuOcultas(maquinas);
+
+    // 3. Agrupa por setor (mantendo contagens reais por setor nos badges)
+    const gruposReais = { "Outros": [] };
+    const gruposVisiveis = { "Outros": [] };
+    CFG.ordemSetores.forEach(s => {
+        gruposReais[s] = [];
+        gruposVisiveis[s] = [];
+    });
+
+    maquinas.forEach(m => {
+        const setor = identificarSetor(m);
+        gruposReais[setor].push(m);
+        if (passaNosFiltros(m)) {
+            gruposVisiveis[setor].push(m);
+        }
+    });
+
+    const flexes = calcularFlexColunas();
+    const htmlPartes = [];
+
+    CFG.ordemSetores.forEach((setor, idx) => {
+        const listaReal = gruposReais[setor];
+        const listaVis = gruposVisiveis[setor].slice().sort(compararMaquinas);
+
+        const qtdLigadas = listaReal.filter(m => obterEstadoBase(m) === "VERDE").length;
+        const qtdManut = listaReal.filter(m => obterEstadoBase(m) === "AMARELO_MANUTENCAO").length;
+        const qtdSetup = listaReal.filter(m => obterEstadoBase(m) === "AMARELO_SETUP").length;
+        const qtdParada = listaReal.filter(m => obterEstadoBase(m) === "VERMELHO").length;
+        const qtdPiscar = listaReal.filter(m => Boolean(m.piscando)).length;
+
+        const isMin = Boolean(uiState.minimizedSectors[setor]);
+
+        if (isMin) {
+            htmlPartes.push(`
+                <section class="sector-col minimized" data-sector="${escapeHtml(setor)}" data-restore-sector="${escapeHtml(setor)}" title="Clique para expandir ${escapeHtml(setor)}">
+                    <div class="sector-min-strip">
+                        <span class="btn-min-sector">+</span>
+                        <span class="sector-min-count">${qtdLigadas}</span>
+                        <span class="sector-min-title">${escapeHtml(setor)}</span>
+                    </div>
+                </section>
+            `);
+        } else {
+            const badges = [`<span class="badge badge-ligada">🟢 ${qtdLigadas}</span>`];
+            if (qtdManut > 0) badges.push(`<span class="badge badge-manut">🟡 ${qtdManut}</span>`);
+            if (qtdSetup > 0) badges.push(`<span class="badge badge-setup">🟠 ${qtdSetup}</span>`);
+            badges.push(`<span class="badge badge-parada">🔴 ${qtdParada}</span>`);
+            if (qtdPiscar > 0) badges.push(`<span class="badge badge-piscar">🔔 ${qtdPiscar}</span>`);
+
+            // Separação de grupos dentro da coluna:
+            // 1) Ligadas / Arranque (VERDE)
+            // 2) Manutenção, Setup e Parando (VERMELHO a piscar) -> sempre visíveis em cards compactos!
+            // 3) Paradas fixas (VERMELHO sem piscar) -> lista 1-linha recolhível
+            const ligadas = listaVis.filter(m => obterEstadoBase(m) === "VERDE");
+            const destaqueAtencao = listaVis.filter(m => {
+                const est = obterEstadoBase(m);
+                return est === "AMARELO_MANUTENCAO" || est === "AMARELO_SETUP" || (est === "VERMELHO" && Boolean(m.piscando));
+            });
+            const paradasFixas = listaVis.filter(m => obterEstadoBase(m) === "VERMELHO" && !m.piscando);
+
+            let corpoHtml = "";
+
+            if (ligadas.length > 0) {
+                corpoHtml += `<div class="cards-grid">${ligadas.map(m => montarCardHtml(m, agoraUtcMs)).join("")}</div>`;
+            } else if (uiState.filterEstado === "todas" || uiState.filterEstado === "ligadas") {
+                corpoHtml += `<div class="vazio-ligada">Nenhuma máquina ligada${uiState.filterEnergia !== "todas" ? " neste filtro" : ""}</div>`;
+            }
+
+            if (destaqueAtencao.length > 0) {
+                if (ligadas.length > 0) {
+                    corpoHtml += `<div class="divisor-coluna">Manutenção / Setup / Parando</div>`;
+                }
+                corpoHtml += `<div class="cards-grid">${destaqueAtencao.map(m => montarCardHtml(m, agoraUtcMs)).join("")}</div>`;
+            }
+
+            if (paradasFixas.length > 0) {
+                const aberta = Boolean(uiState.paradasOpen[setor]);
+                corpoHtml += `
+                    <div class="paradas-box">
+                        <button class="paradas-toggle" data-toggle-paradas="${escapeHtml(setor)}">
+                            <span>🔴 Paradas (${paradasFixas.length})</span>
+                            <span>${aberta ? "▾ Ocultar" : "▸ Mostrar"}</span>
+                        </button>
+                        ${aberta ? `<div class="paradas-list">${paradasFixas.map(m => montarLinhaParadaHtml(m, agoraUtcMs)).join("")}</div>` : ""}
+                    </div>
+                `;
+            }
+
+            if (!corpoHtml) {
+                corpoHtml = `<div class="vazio-ligada">Sem máquinas correspondentes ao filtro</div>`;
+            }
+
+            htmlPartes.push(`
+                <section class="sector-col" data-sector="${escapeHtml(setor)}" style="flex: 1 1 ${flexes[idx].toFixed(2)}%;">
+                    <div class="sector-header ${qtdLigadas > 0 ? "ativo" : ""}">
+                        <div class="sector-header-top">
+                            <span class="sector-nome">${escapeHtml(setor)}</span>
+                            <button class="btn-min-sector" data-min-sector="${escapeHtml(setor)}" title="Minimizar setor">−</button>
+                        </div>
+                        <div class="sector-badges">${badges.join("")}</div>
+                    </div>
+                    <div class="sector-body" data-sector-body="${escapeHtml(setor)}">
+                        ${corpoHtml}
+                    </div>
+                </section>
+            `);
+        }
+
+        // Divisória arrastável entre colunas adjacentes
+        if (idx < CFG.ordemSetores.length - 1) {
+            const nextSetor = CFG.ordemSetores[idx + 1];
+            const desabilitada = isMin || Boolean(uiState.minimizedSectors[nextSetor]);
+            htmlPartes.push(
+                `<div class="splitter ${desabilitada ? "disabled" : ""}" data-splitter-idx="${idx}" title="Arraste para redimensionar colunas (duplo clique para equilibrar)"></div>`
             );
-            document.getElementById('relogio-zsql').textContent =
-                `${{partes.day}}-${{partes.month}}-${{partes.year}} ${{partes.hour}}:${{partes.minute}}:${{partes.second}}`;
-        }}
+        }
+    });
 
-        atualizarRelogio();
-        setInterval(atualizarRelogio, 1000);
-    </script>
-    """
-    components.html(html_relogio, height=42)
+    container.innerHTML = htmlPartes.join("");
 
-def montar_card_html(m: dict, agora: datetime) -> str:
-    maquina = obter_nome_completo(m)
-    estado_base = obter_estado_base(m)
-    piscando = bool(m.get("piscando", False))
-    energia = m.get("energia", "VAPOR")
-    inicio_str = m.get("inicio", "")
+    // Secção Outros (se surgir alguma máquina não mapeada)
+    const outrosVis = gruposVisiveis["Outros"].slice().sort(compararMaquinas);
+    if (outrosVis.length > 0) {
+        outrosBar.style.display = "block";
+        outrosBar.innerHTML = `
+            <div class="divisor-coluna" style="margin-top:0;">Outros (${outrosVis.length})</div>
+            <div class="cards-grid">${outrosVis.map(m => montarCardHtml(m, agoraUtcMs)).join("")}</div>
+        `;
+    } else {
+        outrosBar.style.display = "none";
+    }
 
-    try:
-        dt_inicio = datetime.strptime(inicio_str, "%d/%m/%Y %H:%M:%S")
-        total_seg = max(0, int((agora - dt_inicio).total_seconds()))
-        dias, resto_dia = divmod(total_seg, 86400)
-        horas, resto = divmod(resto_dia, 3600)
-        minutos, segundos = divmod(resto, 60)
+    // Restaura o scroll de cada coluna
+    document.querySelectorAll(".sector-body[data-sector-body]").forEach(el => {
+        const s = el.dataset.sectorBody;
+        if (s in scrolls) el.scrollTop = scrolls[s];
+    });
+}
 
-        if dias > 0:
-            tempo_str = f"{dias}d {horas:02d}h {minutos:02d}m {segundos:02d}s"
-        else:
-            tempo_str = f"{horas:02d}h {minutos:02d}m {segundos:02d}s"
+// ============================================================================
+// POLLING FIREBASE (2s) + DETEÇÃO DE ALERTAS SONOROS
+// ============================================================================
+function verificarAlertas(dados) {
+    if (!dados || !dados.maquinas) return;
+    let maquinas = Array.isArray(dados.maquinas) ? dados.maquinas : Object.values(dados.maquinas);
+    maquinas = maquinas.filter(m => !deveOcultarCodigo(m));
 
-        data_str = dt_inicio.strftime("%Y-%m-%d %H:%M")
-    except Exception:
-        tempo_str = "Desconhecido"
-        data_str = "--"
+    const novasPiscandoVerde = new Set();
+    const arranquesNovos = [];
 
-    if estado_base == "VERDE":
-        classe_cor = "zsql-verde"
-        faixa_html = ""
-        if piscando:
-            pill_html = '<span class="zsql-header-pill hpill-arranque">▲ Arranque</span>'
-        else:
-            pill_html = '<span class="zsql-header-pill hpill-ligada">● Ligada</span>'
-    elif estado_base == "VERMELHO":
-        classe_cor = "zsql-vermelho"
-        faixa_html = ""
-        if piscando:
-            pill_html = '<span class="zsql-header-pill hpill-parando">▼ Parando</span>'
-        else:
-            pill_html = '<span class="zsql-header-pill hpill-parada">Parada</span>'
-    elif estado_base == "AMARELO_MANUTENCAO":
-        classe_cor = "zsql-manutencao"
-        faixa_html = '<div class="zsql-faixa-amarela"></div>'
-        pill_html = '<span class="zsql-header-pill hpill-manut">Manutenção</span>'
-    else:
-        classe_cor = "zsql-setup"
-        faixa_html = '<div class="zsql-faixa-laranja"></div>'
-        pill_html = '<span class="zsql-header-pill hpill-setup">Setup</span>'
+    let cargaVapor = 0;
+    maquinas.forEach(m => {
+        const est = obterEstadoBase(m);
+        const id = obterIdMaquina(m);
+        if (est === "VERDE" && m.piscando) {
+            novasPiscandoVerde.add(id);
+            if (firstPollProcessed && !prevBlinkingGreen.has(id)) {
+                arranquesNovos.push(obterNomeCompleto(m));
+            }
+        }
+        if (est === "VERDE" && normalizarTexto(m.energia) === "VAPOR") {
+            cargaVapor += obterPesoVapor(m);
+        }
+    });
 
-    classe_pisca = "piscando" if piscando else ""
+    if (firstPollProcessed) {
+        if (arranquesNovos.length > 0) {
+            tocarSomArranque();
+            mostrarToast(`🟢 ARRANQUE: ${arranquesNovos.join(", ")}`, false);
+        }
+        const cargaAltaAgora = cargaVapor > 20;
+        const agora = Date.now();
+        if (cargaAltaAgora && (!prevCargaAlta || agora - lastCargaAlertTime > 60000)) {
+            tocarSomCargaAlta();
+            mostrarToast(`⚠️ CARGA ALTA DE VAPOR: ${cargaVapor} Pts`, true);
+            lastCargaAlertTime = agora;
+        }
+        prevCargaAlta = cargaAltaAgora;
+    } else {
+        prevCargaAlta = cargaVapor > 20;
+        firstPollProcessed = true;
+    }
 
-    return (
-        f'<div class="zsql-card {classe_cor} {classe_pisca}">'
-        f'<div class="zsql-header"><span>{maquina}</span>{pill_html}</div>'
-        f'{faixa_html}'
-        f'<div class="zsql-body">'
-        f'<div class="zsql-meta"><span>{data_str}</span><span class="zsql-energia">{energia}</span></div>'
-        f'<div class="zsql-tempo">⏱️ {tempo_str}</div>'
-        f'</div>'
-        f'</div>'
-    )
+    prevBlinkingGreen = novasPiscandoVerde;
+}
 
-def montar_header_setor_html(setor_nome: str, lista_setor: list) -> str:
-    qtd_ligadas = sum(1 for m in lista_setor if obter_estado_base(m) == "VERDE")
-    qtd_manut = sum(1 for m in lista_setor if obter_estado_base(m) == "AMARELO_MANUTENCAO")
-    qtd_setup = sum(1 for m in lista_setor if obter_estado_base(m) == "AMARELO_SETUP")
-    qtd_parada = sum(1 for m in lista_setor if obter_estado_base(m) == "VERMELHO")
-    qtd_piscar = sum(1 for m in lista_setor if m.get("piscando"))
+async function buscarFirebase() {
+    const led = document.getElementById("led-online");
+    try {
+        const resp = await fetch(CFG.firebaseUrl, { cache: "no-store" });
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        const dados = await resp.json();
+        led.classList.remove("warn");
 
-    badges = [f'<span class="zsql-badge zsql-badge-ligada">🟢 {qtd_ligadas} Ligadas</span>']
-    if qtd_manut > 0:
-        badges.append(f'<span class="zsql-badge zsql-badge-manut">🟡 {qtd_manut} Manut.</span>')
-    if qtd_setup > 0:
-        badges.append(f'<span class="zsql-badge zsql-badge-setup">🟠 {qtd_setup} Setup</span>')
-    badges.append(f'<span class="zsql-badge zsql-badge-parada">🔴 {qtd_parada} Paradas</span>')
-    if qtd_piscar > 0:
-        badges.append(f'<span class="zsql-badge zsql-badge-piscar">🔔 {qtd_piscar}</span>')
+        if (dados) {
+            offsetZsqlMs = calcularOffsetZsqlMs(dados);
+            verificarAlertas(dados);
 
-    classe_ativo = "zsql-coluna-header-ativo" if qtd_ligadas > 0 else ""
+            const novoHash = JSON.stringify({
+                maquinas: dados.maquinas,
+                atualizado_em: dados.atualizado_em,
+                relogio_fonte: dados.relogio_fonte
+            });
 
-    return (
-        f'<div class="zsql-coluna-header {classe_ativo}">'
-        f'<div class="zsql-setor-nome">{setor_nome}</div>'
-        f'<div class="zsql-setor-badges">{"".join(badges)}</div>'
-        f'</div>'
-    )
+            if (novoHash !== lastPayloadHash) {
+                latestData = dados;
+                lastPayloadHash = novoHash;
+                renderizarPainel();
+            }
+        }
+    } catch (_) {
+        led.classList.add("warn");
+    }
+}
 
-# 4. ATUALIZAÇÃO DOS CARDS EM TEMPO REAL (A cada 2 segundos)
-@st.fragment(run_every=2)
-def atualizar_conteudo():
-    try:
-        dados = buscar_dados_firebase()
-        if not dados or not dados.get("maquinas"):
-            st.markdown(
-                '<div class="zsql-topbar"><div class="zsql-topbar-title">🔥 Central de Comando: Caldeira Biomassa</div></div>',
-                unsafe_allow_html=True
-            )
-            st.info("Aguardando o primeiro envio do monitor local...")
-            return
-    except Exception:
-        st.markdown(
-            '<div class="zsql-topbar"><div class="zsql-topbar-title">🔥 Central de Comando: Caldeira Biomassa</div></div>',
-            unsafe_allow_html=True
-        )
-        st.warning("A sincronizar com o servidor em tempo real...")
-        return
+// ============================================================================
+// TICK DE 1 SEGUNDO (RELÓGIO ZSQL02 + CRONÓMETROS IN-PLACE SEM REBUILD)
+// ============================================================================
+function atualizarRelogioECronometros() {
+    const agoraUtcMs = Date.now() + offsetZsqlMs;
 
-    atualizado_em = dados.get("atualizado_em", "--")
-    offset_ms = calcular_offset_zsql_ms(dados)
-    agora = obter_agora_zsql(offset_ms)
+    const partes = Object.fromEntries(
+        fmtLisbonParts.formatToParts(new Date(agoraUtcMs)).map(p => [p.type, p.value])
+    );
+    document.getElementById("relogio-zsql").textContent =
+        `${partes.day}-${partes.month}-${partes.year} ${partes.hour}:${partes.minute}:${partes.second}`;
 
-    maquinas = dados.get("maquinas", [])
-    if isinstance(maquinas, dict):
-        maquinas = list(maquinas.values())
+    document.querySelectorAll("[data-timer-ms]").forEach(el => {
+        const ms = Number(el.dataset.timerMs);
+        if (!ms) return;
+        const txt = formatDuracao((agoraUtcMs - ms) / 1000);
+        el.textContent = el.dataset.timerPlain ? txt : `⏱️ ${txt}`;
+    });
+}
 
-    # Remove as máquinas ocultas antes de agrupar e calcular carga
-    maquinas = [m for m in maquinas if not deve_ocultar(m)]
+// ============================================================================
+// ARRASTE DAS DIVISÓRIAS DE COLUNA (POINTER EVENTS)
+// ============================================================================
+let dragState = null;
 
-    # Métricas gerais na barra superior compacta
-    total_ligadas = sum(1 for m in maquinas if obter_estado_base(m) == "VERDE")
-    carga_vapor_atual = sum(
-        obter_peso_vapor(m)
-        for m in maquinas
-        if obter_estado_base(m) == "VERDE" and normalizar_texto(m.get("energia", "")) == "VAPOR"
-    )
-    pct_vapor = min(int((carga_vapor_atual / 30.0) * 100), 100)
-    cor_barra = "#FF5252" if carga_vapor_atual > 20 else ("#FFB74D" if carga_vapor_atual >= 14 else "#00E676")
-    alerta_html = (
-        '<span class="zsql-alerta-inline">⚠️ CARGA ALTA — PREPARE A FORNALHA</span>'
-        if carga_vapor_atual > 20 else ""
-    )
+document.addEventListener("pointerdown", e => {
+    const splitter = e.target.closest(".splitter");
+    if (!splitter || splitter.classList.contains("disabled")) return;
 
-    st.markdown(
-        f'<div class="zsql-topbar">'
-        f'<div class="zsql-topbar-title">🔥 Central de Comando: Caldeira Biomassa</div>'
-        f'<div class="zsql-topbar-stats">'
-        f'<div class="zsql-stat-chip zsql-stat-chip-verde">🟢 Ligadas: {total_ligadas} / {len(maquinas)}</div>'
-        f'<div class="zsql-stat-chip">'
-        f'<div class="zsql-vapor-wrap">'
-        f'<span>Vapor: {carga_vapor_atual} Pts</span>'
-        f'<div class="zsql-vapor-bar"><div class="zsql-vapor-fill" style="width:{pct_vapor}%; background-color:{cor_barra};"></div></div>'
-        f'</div>'
-        f'</div>'
-        f'{alerta_html}'
-        f'</div>'
-        f'</div>',
-        unsafe_allow_html=True
-    )
+    const idx = Number(splitter.dataset.splitterIdx);
+    const container = document.getElementById("columns-container");
+    const rect = container.getBoundingClientRect();
 
-    # Agrupa as máquinas mantendo cada uma no seu setor
-    grupos = {setor: [] for setor in ORDEM_SETORES_COLUNAS}
-    grupos["Outros"] = []
-    for m in maquinas:
-        grupos[identificar_setor(m)].append(m)
+    // Soma real das larguras das colunas não minimizadas
+    const minColsCount = CFG.ordemSetores.filter(s => uiState.minimizedSectors[s]).length;
+    const availWidth = rect.width - (minColsCount * 42) - 20;
+    if (availWidth <= 0) return;
 
-    # 3 COLUNAS LADO A LADO (DE CIMA PARA BAIXO, ARRANQUE/LIGADAS NO TOPO)
-    colunas_setores = st.columns(len(ORDEM_SETORES_COLUNAS), gap="medium")
+    splitter.setPointerCapture(e.pointerId);
+    splitter.classList.add("dragging");
 
-    for idx, setor_nome in enumerate(ORDEM_SETORES_COLUNAS):
-        lista_setor = grupos[setor_nome]
-        lista_setor.sort(key=chave_ordenacao_maquina)
+    dragState = {
+        idx,
+        startX: e.clientX,
+        availWidth,
+        startWLeft: uiState.colWidths[idx],
+        startWRight: uiState.colWidths[idx + 1],
+        splitter
+    };
+});
 
-        ligadas_setor = [m for m in lista_setor if obter_estado_base(m) == "VERDE"]
-        restantes_setor = [m for m in lista_setor if obter_estado_base(m) != "VERDE"]
+document.addEventListener("pointermove", e => {
+    if (!dragState) return;
+    const dx = e.clientX - dragState.startX;
+    const deltaPct = (dx / dragState.availWidth) * 100;
 
-        with colunas_setores[idx]:
-            blocos_html = [montar_header_setor_html(setor_nome, lista_setor)]
+    const somaPar = dragState.startWLeft + dragState.startWRight;
+    const minW = 16;
+    let novoLeft = dragState.startWLeft + deltaPct;
+    novoLeft = Math.max(minW, Math.min(somaPar - minW, novoLeft));
+    const novoRight = somaPar - novoLeft;
 
-            if ligadas_setor:
-                for m in ligadas_setor:
-                    blocos_html.append(montar_card_html(m, agora))
-            else:
-                blocos_html.append('<div class="zsql-vazio-ligada">Nenhuma máquina ligada neste setor</div>')
+    uiState.colWidths[dragState.idx] = novoLeft;
+    uiState.colWidths[dragState.idx + 1] = novoRight;
+    aplicarLargurasNoDom();
+});
 
-            if restantes_setor:
-                if ligadas_setor:
-                    blocos_html.append('<div class="zsql-divisor-coluna">Manutenção / Setup / Paradas</div>')
-                for m in restantes_setor:
-                    blocos_html.append(montar_card_html(m, agora))
+document.addEventListener("pointerup", () => {
+    if (!dragState) return;
+    dragState.splitter.classList.remove("dragging");
+    dragState = null;
+    salvarEstadoUI();
+});
 
-            st.markdown("".join(blocos_html), unsafe_allow_html=True)
+document.addEventListener("dblclick", e => {
+    const splitter = e.target.closest(".splitter");
+    if (!splitter) return;
+    uiState.colWidths = [33.33, 33.34, 33.33];
+    salvarEstadoUI();
+    aplicarLargurasNoDom();
+    mostrarToast("↔️ Largura das colunas equilibrada");
+});
 
-    # Se surgir alguma máquina não mapeada em nenhum dos 3 setores, exibe abaixo
-    if grupos["Outros"]:
-        lista_outros = grupos["Outros"]
-        lista_outros.sort(key=chave_ordenacao_maquina)
-        st.markdown(montar_header_setor_html("Outros", lista_outros), unsafe_allow_html=True)
-        for i in range(0, len(lista_outros), 3):
-            cols_outros = st.columns(3, gap="medium")
-            for j in range(3):
-                if i + j < len(lista_outros):
-                    with cols_outros[j]:
-                        st.markdown(montar_card_html(lista_outros[i + j], agora), unsafe_allow_html=True)
+// ============================================================================
+// DELEGAÇÃO DE CLIQUES (FILTROS, DENSIDADE, CARDS, PIN, OCULTAR, RESET)
+// ============================================================================
+document.addEventListener("click", e => {
+    // 1. Filtros de Estado
+    const btnEstado = e.target.closest("[data-filter-estado]");
+    if (btnEstado) {
+        uiState.filterEstado = btnEstado.dataset.filterEstado;
+        salvarEstadoUI();
+        renderizarPainel();
+        return;
+    }
 
-    qtd_piscando = sum(1 for m in maquinas if m.get("piscando"))
-    st.caption(f"🟢 Último pulso do monitor: {atualizado_em} | Máquinas ligadas: {total_ligadas} | A piscar: {qtd_piscando}")
+    // 2. Filtros de Energia
+    const btnEnergia = e.target.closest("[data-filter-energia]");
+    if (btnEnergia) {
+        uiState.filterEnergia = btnEnergia.dataset.filterEnergia;
+        salvarEstadoUI();
+        renderizarPainel();
+        return;
+    }
 
-atualizar_conteudo()
-render_barra_relogio_zsql()
+    // 3. Densidade
+    const btnDensity = e.target.closest("[data-density]");
+    if (btnDensity) {
+        uiState.density = btnDensity.dataset.density;
+        salvarEstadoUI();
+        aplicarEstiloBotoes();
+        return;
+    }
+
+    // 4. Botão Som
+    if (e.target.closest("#btn-sound")) {
+        soundEnabled = !soundEnabled;
+        if (soundEnabled) {
+            garantirAudioCtx();
+            tocarTom(780, 0, 0.10, "sine", 0.10);
+            mostrarToast("🔊 Alertas sonoros ativados (Arranque e Carga > 20 Pts)");
+        } else {
+            mostrarToast("🔇 Alertas sonoros silenciados");
+        }
+        aplicarEstiloBotoes();
+        return;
+    }
+
+    // 5. Resetar Layout
+    if (e.target.closest("#btn-reset")) {
+        localStorage.removeItem(STORAGE_KEY);
+        uiState = estadoPadrao();
+        expandedCardId = null;
+        document.getElementById("hidden-popover").classList.remove("open");
+        renderizarPainel();
+        mostrarToast("↺ Layout restaurado para o padrão");
+        return;
+    }
+
+    // 6. Menu de máquinas ocultas
+    if (e.target.closest("#btn-hidden-menu")) {
+        document.getElementById("hidden-popover").classList.toggle("open");
+        return;
+    }
+    if (e.target.closest("#btn-restore-all")) {
+        uiState.hiddenUI = [];
+        salvarEstadoUI();
+        renderizarPainel();
+        return;
+    }
+    const btnRestoreOne = e.target.closest("[data-restore-id]");
+    if (btnRestoreOne) {
+        const id = btnRestoreOne.dataset.restoreId;
+        uiState.hiddenUI = uiState.hiddenUI.filter(x => x !== id);
+        salvarEstadoUI();
+        renderizarPainel();
+        return;
+    }
+    if (!e.target.closest("#hidden-menu-wrap")) {
+        document.getElementById("hidden-popover").classList.remove("open");
+    }
+
+    // 7. Minimizar / Restaurar setor
+    const btnMin = e.target.closest("[data-min-sector]");
+    if (btnMin) {
+        const s = btnMin.dataset.minSector;
+        const ativos = CFG.ordemSetores.filter(x => !uiState.minimizedSectors[x]);
+        if (ativos.length <= 1) {
+            mostrarToast("Pelo menos 1 setor precisa ficar aberto.", true);
+            return;
+        }
+        uiState.minimizedSectors[s] = true;
+        salvarEstadoUI();
+        renderizarPainel();
+        return;
+    }
+    const stripRestore = e.target.closest("[data-restore-sector]");
+    if (stripRestore) {
+        const s = stripRestore.dataset.restoreSector;
+        uiState.minimizedSectors[s] = false;
+        salvarEstadoUI();
+        renderizarPainel();
+        return;
+    }
+
+    // 8. Recolher / Expandir lista de Paradas
+    const btnParadas = e.target.closest("[data-toggle-paradas]");
+    if (btnParadas) {
+        const s = btnParadas.dataset.toggleParadas;
+        uiState.paradasOpen[s] = !uiState.paradasOpen[s];
+        salvarEstadoUI();
+        renderizarPainel();
+        return;
+    }
+
+    // 9. Ações internas do card (Fixar / Ocultar)
+    const btnAction = e.target.closest("[data-action]");
+    if (btnAction) {
+        const action = btnAction.dataset.action;
+        const id = btnAction.dataset.id;
+        if (action === "pin") {
+            if (uiState.pinned.includes(id)) {
+                uiState.pinned = uiState.pinned.filter(x => x !== id);
+            } else {
+                uiState.pinned.push(id);
+            }
+        } else if (action === "hide") {
+            if (!uiState.hiddenUI.includes(id)) uiState.hiddenUI.push(id);
+            if (expandedCardId === id) expandedCardId = null;
+        }
+        salvarEstadoUI();
+        renderizarPainel();
+        return;
+    }
+
+    // 10. Clique num card ou linha parada (abre/fecha detalhes)
+    const cardEl = e.target.closest("[data-card-id]");
+    if (cardEl) {
+        const id = cardEl.dataset.cardId;
+        expandedCardId = expandedCardId === id ? null : id;
+        renderizarPainel();
+        return;
+    }
+});
+
+// ============================================================================
+// ARRANQUE
+// ============================================================================
+if (latestData) {
+    lastPayloadHash = JSON.stringify({
+        maquinas: latestData.maquinas,
+        atualizado_em: latestData.atualizado_em,
+        relogio_fonte: latestData.relogio_fonte
+    });
+    verificarAlertas(latestData);
+}
+
+renderizarPainel();
+atualizarRelogioECronometros();
+setInterval(atualizarRelogioECronometros, 1000);
+setInterval(buscarFirebase, CFG.pollMs);
+buscarFirebase();
+</script>
+</body>
+</html>
+"""
+
+html_final = HTML_PAINEL.replace(
+    "__CONFIG_JSON__",
+    json.dumps(CONFIG_FRONTEND, ensure_ascii=False),
+)
+
+components.html(html_final, height=900, scrolling=False)
