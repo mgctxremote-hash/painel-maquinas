@@ -1,7 +1,4 @@
-import ast
-import warnings
-
-painel_code = '''import json
+import json
 import requests
 import streamlit as st
 import streamlit.components.v1 as components
@@ -2374,26 +2371,7 @@ buscarFirebase();
 </html>
 """
 
-config_json_seguro = json.dumps(CONFIG_FRONTEND, ensure_ascii=False).replace("</", "<\\/")
+config_json_seguro = json.dumps(CONFIG_FRONTEND, ensure_ascii=False).replace("</", r"<\/")
 html_final = HTML_PAINEL.replace("__CONFIG_JSON__", config_json_seguro)
 
 components.html(html_final, height=900, scrolling=False)
-'''
-
-# Validate Python syntax strictly (turning SyntaxWarnings into errors)
-with warnings.catch_warnings():
-    warnings.simplefilter("error")
-    ast.parse(painel_code)
-    compile(painel_code, "painel.py", "exec")
-
-# Verify no unescaped triple quotes inside HTML_PAINEL and check line count
-lines = painel_code.splitlines()
-assert len(lines) > 800
-
-with open("painel.txt", "w", encoding="utf-8", newline="\n") as f:
-    f.write(painel_code)
-
-with open("painel.py", "w", encoding="utf-8", newline="\n") as f:
-    f.write(painel_code)
-
-print(f"OK! Linhas: {len(lines)}, Bytes: {len(painel_code.encode('utf-8'))}")
