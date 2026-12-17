@@ -1,4 +1,5 @@
 import json
+import time
 import requests
 import streamlit as st
 import streamlit.components.v1 as components
@@ -6,8 +7,20 @@ import streamlit.components.v1 as components
 # 1. CONFIGURAÇÃO DA PÁGINA
 st.set_page_config(page_title="Painel Central - Biomassa", page_icon="🔥", layout="wide")
 
-# 2. LIGAÇÃO AO FIREBASE
-FIREBASE_URL = "https://caldeiras-99-default-rtdb.europe-west1.firebasedatabase.app"
+
+def ler_secret(chave: str, padrao: str = "") -> str:
+    try:
+        valor = st.secrets.get(chave, padrao)
+        return str(valor).strip() if valor is not None else padrao
+    except Exception:
+        return padrao
+
+
+# 2. LIGAÇÃO AO FIREBASE (URL + AUTENTICAÇÃO VIA STREAMLIT SECRETS)
+FIREBASE_URL = ler_secret(
+    "FIREBASE_URL",
+    "https://caldeiras-99-default-rtdb.europe-west1.firebasedatabase.app",
+).rstrip("/")
 CAMINHO_FIREBASE = f"{FIREBASE_URL}/painel_biomassa.json"
 
 # ==============================================================================
@@ -46,7 +59,6 @@ NOMES_COMPLETOS = {
     "RAM.6": "Râmula 6",
     "RAM 7": "Râmula 7",
     "RAM.7": "Râmula 7",
-    "RAM 8": "Râmula 8",
     "SANF 2": "Sanfor 2",
     "SANF 3": "Sanfor 3",
     "CALAND": "Calandra",
@@ -108,8 +120,7 @@ SETORES_MAQUINAS = {
         "RAM 5", "RAM.5", "Râmula 5",
         "RAM 6", "RAM.6", "Râmula 6",
         "RAM 7", "RAM.7", "Râmula 7",
-        "RAM 8", "RAM.8", "Râmula 8",
-	"ESM.6", "ESM 6", "Esmeril 6",
+        "ESM.6", "ESM 6", "Esmeril 6",
         "ESM.7", "ESM 7", "Esmeril 7",
         "BIC 5",
         "POLI 2", "Polmerizador 2",
@@ -139,6 +150,83 @@ PESO_VAPOR = {
     "Enrolador 1": 1, "ENR 1": 1, "Enrolador 2": 1, "ENR 2": 1,
     "Calandra": 2, "CALAND": 2,
 }
+
+
+# ==============================================================================
+# AUTENTICAÇÃO SILENCIOSA NO FIREBASE (CONTA SÓ-LEITURA)
+# ==============================================================================
+def autenticar_firebase_painel():
+    chaves_obrigatorias = [
+        "FIREBASE_API_KEY",
+        "FIREBASE_PAINEL_EMAIL",
+        "FIREBASE_PAINEL_SENHA",
+    ]
+    faltando = [c for c in chaves_obrigatorias if not ler_secret(c)]
+    if faltando:
+        st.error(
+            "Faltam credenciais nos Secrets do Streamlit Cloud: "
+            + ", ".join(faltando)
+            + ". Vá em Settings -> Secrets e adicione as 3 variáveis."
+        )
+        st.stop()
+
+    api_key = ler_secret("FIREBASE_API_KEY")
+    email = ler_secret("FIREBASE_PAINEL_EMAIL")
+    senha = ler_secret("FIREBASE_PAINEL_SENHA")
+
+    url_auth = (
+        "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword"
+        f"?key={api_key}"
+    )
+    try:
+        resp = requests.post(
+            url_auth,
+            json={"email": email, "password": senha, "returnSecureToken": True},
+            timeout=8,
+        )
+        dados_auth = resp.json()
+        if resp.status_code != 200 or "idToken" not in dados_auth:
+            msg_erro = dados_auth.get("error", {}).get("message", resp.text)
+            st.error(
+                f"Falha ao autenticar no Firebase ({msg_erro}). "
+                "Confira FIREBASE_API_KEY, FIREBASE_PAINEL_EMAIL e FIREBASE_PAINEL_SENHA nos Secrets."
+            )
+            st.stop()
+
+        expires_in = int(dados_auth.get("expiresIn", 3600))
+        return {
+            "apiKey": api_key,
+            "idToken": dados_auth["idToken"],
+            "refreshToken": dados_auth["refreshToken"],
+            "uid": dados_auth.get("localId", ""),
+            "tokenExpiresAtMs": int((time.time() + expires_in) * 1000),
+        }
+    except Exception as e:
+        st.error(f"Erro de ligação ao Firebase Authentication: {e}")
+        st.stop()
+
+
+def carregar_snapshot_inicial(id_token: str):
+    """Carrega um snapshot inicial autenticado e devolve também diagnóstico se falhar."""
+    try:
+        resp = requests.get(
+            CAMINHO_FIREBASE,
+            params={"auth": id_token},
+            timeout=4,
+        )
+        if resp.status_code in (401, 403):
+            return None, f"Permissão negada pelo Firebase (HTTP {resp.status_code})."
+        resp.raise_for_status()
+        dados = resp.json()
+        if dados is None:
+            return None, "Ligação autenticada OK, mas o nó /painel_biomassa está vazio no Firebase."
+        return dados, ""
+    except Exception as e:
+        return None, f"Erro inicial ao ler Firebase: {e}"
+
+
+AUTH_DATA = autenticar_firebase_painel()
+SNAPSHOT_INICIAL, ERRO_INICIAL = carregar_snapshot_inicial(AUTH_DATA["idToken"])
 
 # ==============================================================================
 # REMOVE MARGENS DO STREAMLIT PARA O PAINEL OCUPAR 100% DO ECRÃ
@@ -182,19 +270,13 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-
-def carregar_snapshot_inicial():
-    """Carrega um snapshot inicial no servidor para abertura instantânea."""
-    try:
-        resp = requests.get(CAMINHO_FIREBASE, timeout=4)
-        resp.raise_for_status()
-        return resp.json()
-    except Exception:
-        return None
-
-
 CONFIG_FRONTEND = {
     "firebaseUrl": CAMINHO_FIREBASE,
+    "apiKey": AUTH_DATA["apiKey"],
+    "idToken": AUTH_DATA["idToken"],
+    "refreshToken": AUTH_DATA["refreshToken"],
+    "uid": AUTH_DATA["uid"],
+    "tokenExpiresAtMs": AUTH_DATA["tokenExpiresAtMs"],
     "pollMs": 2000,
     "maquinasOcultas": MAQUINAS_OCULTAS,
     "termosOcultos": TERMOS_OCULTOS,
@@ -202,7 +284,8 @@ CONFIG_FRONTEND = {
     "ordemSetores": ORDEM_SETORES_COLUNAS,
     "setoresMaquinas": SETORES_MAQUINAS,
     "pesoVapor": PESO_VAPOR,
-    "initialData": carregar_snapshot_inicial(),
+    "initialData": SNAPSHOT_INICIAL,
+    "initialDiag": ERRO_INICIAL,
 }
 
 HTML_PAINEL = r"""<!DOCTYPE html>
@@ -219,7 +302,6 @@ HTML_PAINEL = r"""<!DOCTYPE html>
     --text-main: #f1f5f9;
     --text-muted: #94a3b8;
 
-    /* Variáveis de densidade (padrão: compacto) */
     --card-min-w: 245px;
     --card-radius: 5px;
     --card-gap: 7px;
@@ -259,11 +341,7 @@ body.density-grande {
     --faixa-h: 6px;
 }
 
-* {
-    box-sizing: border-box;
-    margin: 0;
-    padding: 0;
-}
+* { box-sizing: border-box; margin: 0; padding: 0; }
 
 html, body {
     width: 100%;
@@ -284,9 +362,6 @@ html, body {
     overflow: hidden;
 }
 
-/* ==========================================================================
-   TOPBAR (CARGA REAL + FILTROS + DENSIDADE + SOM + RESET)
-   ========================================================================== */
 .topbar {
     flex-shrink: 0;
     background: var(--bg-panel);
@@ -306,26 +381,9 @@ html, body {
     gap: 8px;
 }
 
-.brand-group {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-}
-
-.brand-title {
-    font-size: 16px;
-    font-weight: 800;
-    letter-spacing: 0.2px;
-    white-space: nowrap;
-}
-
-.stats-group {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 8px;
-}
+.brand-group { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.brand-title { font-size: 16px; font-weight: 800; letter-spacing: 0.2px; white-space: nowrap; }
+.stats-group { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 
 .stat-chip {
     display: inline-flex;
@@ -377,7 +435,6 @@ html, body {
     50% { opacity: 0.55; }
 }
 
-/* Barra de controlos e filtros */
 .controls-row {
     display: flex;
     align-items: center;
@@ -388,13 +445,7 @@ html, body {
     border-top: 1px solid rgba(148, 163, 184, 0.12);
 }
 
-.control-group {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 5px;
-}
-
+.control-group { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
 .control-label {
     font-size: 10.5px;
     font-weight: 700;
@@ -404,12 +455,7 @@ html, body {
     margin-right: 2px;
 }
 
-.sep-v {
-    width: 1px;
-    height: 18px;
-    background: rgba(148, 163, 184, 0.22);
-    margin: 0 4px;
-}
+.sep-v { width: 1px; height: 18px; background: rgba(148, 163, 184, 0.22); margin: 0 4px; }
 
 .btn-pill {
     appearance: none;
@@ -429,41 +475,13 @@ html, body {
     white-space: nowrap;
 }
 
-.btn-pill:hover {
-    background: #2d374b;
-    border-color: #3b82f6;
-    color: #ffffff;
-}
+.btn-pill:hover { background: #2d374b; border-color: #3b82f6; color: #ffffff; }
+.btn-pill.active { background: #1f538d; border-color: #60a5fa; color: #ffffff; }
+.btn-pill.sound-on { background: rgba(0, 168, 63, 0.25); border-color: #00E676; color: #00E676; }
+.btn-pill.btn-hidden-count { background: rgba(255, 193, 7, 0.18); border-color: rgba(255, 193, 7, 0.55); color: #FFD54F; }
+.btn-pill.btn-reset:hover { background: rgba(239, 68, 68, 0.22); border-color: #ef4444; color: #fca5a5; }
 
-.btn-pill.active {
-    background: #1f538d;
-    border-color: #60a5fa;
-    color: #ffffff;
-}
-
-.btn-pill.sound-on {
-    background: rgba(0, 168, 63, 0.25);
-    border-color: #00E676;
-    color: #00E676;
-}
-
-.btn-pill.btn-hidden-count {
-    background: rgba(255, 193, 7, 0.18);
-    border-color: rgba(255, 193, 7, 0.55);
-    color: #FFD54F;
-}
-
-.btn-pill.btn-reset:hover {
-    background: rgba(239, 68, 68, 0.22);
-    border-color: #ef4444;
-    color: #fca5a5;
-}
-
-/* Popover de máquinas ocultas */
-.hidden-menu-wrap {
-    position: relative;
-}
-
+.hidden-menu-wrap { position: relative; }
 .hidden-popover {
     position: absolute;
     top: calc(100% + 6px);
@@ -479,11 +497,7 @@ html, body {
     z-index: 100;
     display: none;
 }
-
-.hidden-popover.open {
-    display: block;
-}
-
+.hidden-popover.open { display: block; }
 .hidden-popover-header {
     display: flex;
     justify-content: space-between;
@@ -496,7 +510,6 @@ html, body {
     margin-bottom: 6px;
     border-bottom: 1px solid var(--border-subtle);
 }
-
 .hidden-item {
     display: flex;
     justify-content: space-between;
@@ -507,14 +520,8 @@ html, body {
     font-size: 12px;
     font-weight: 600;
 }
+.hidden-item:hover { background: rgba(255, 255, 255, 0.06); }
 
-.hidden-item:hover {
-    background: rgba(255, 255, 255, 0.06);
-}
-
-/* ==========================================================================
-   ÁREA PRINCIPAL: 3 COLUNAS ARRASTÁVEIS COM SCROLL INDEPENDENTE
-   ========================================================================== */
 .workspace {
     flex: 1;
     min-height: 0;
@@ -558,11 +565,7 @@ html, body {
     padding: 8px 4px;
     gap: 10px;
 }
-
-.sector-col.minimized:hover {
-    background: rgba(70, 130, 180, 0.20);
-}
-
+.sector-col.minimized:hover { background: rgba(70, 130, 180, 0.20); }
 .sector-min-strip {
     display: flex;
     flex-direction: column;
@@ -572,7 +575,6 @@ html, body {
     width: 100%;
     height: 100%;
 }
-
 .sector-min-title {
     writing-mode: vertical-rl;
     transform: rotate(180deg);
@@ -582,7 +584,6 @@ html, body {
     text-transform: uppercase;
     color: #5DA9E9;
 }
-
 .sector-min-count {
     font-size: 11px;
     font-weight: 800;
@@ -593,7 +594,6 @@ html, body {
     border: 1px solid rgba(0, 168, 63, 0.55);
 }
 
-/* Divisória arrastável entre colunas */
 .splitter {
     flex: 0 0 10px;
     cursor: col-resize;
@@ -604,7 +604,6 @@ html, body {
     z-index: 10;
     touch-action: none;
 }
-
 .splitter::before {
     content: "";
     width: 3px;
@@ -613,25 +612,11 @@ html, body {
     background: rgba(148, 163, 184, 0.28);
     transition: background 0.15s, height 0.15s, width 0.15s;
 }
-
 .splitter:hover::before,
-.splitter.dragging::before {
-    background: #3b82f6;
-    height: 75%;
-    width: 4px;
-}
+.splitter.dragging::before { background: #3b82f6; height: 75%; width: 4px; }
+.splitter.disabled { flex: 0 0 6px; cursor: default; pointer-events: none; }
+.splitter.disabled::before { display: none; }
 
-.splitter.disabled {
-    flex: 0 0 6px;
-    cursor: default;
-    pointer-events: none;
-}
-
-.splitter.disabled::before {
-    display: none;
-}
-
-/* Cabeçalho fixo de cada setor */
 .sector-header {
     flex-shrink: 0;
     border-top: 3px solid #4682B4;
@@ -639,11 +624,7 @@ html, body {
     padding: 6px 8px;
     border-bottom: 1px solid rgba(148, 163, 184, 0.14);
 }
-
-.sector-header.ativo {
-    border-top-color: #00A83F;
-}
-
+.sector-header.ativo { border-top-color: #00A83F; }
 .sector-header-top {
     display: flex;
     align-items: center;
@@ -651,7 +632,6 @@ html, body {
     gap: 6px;
     margin-bottom: 4px;
 }
-
 .sector-nome {
     color: #5DA9E9;
     font-size: 13.5px;
@@ -659,7 +639,6 @@ html, body {
     letter-spacing: 0.7px;
     text-transform: uppercase;
 }
-
 .btn-min-sector {
     appearance: none;
     border: 1px solid rgba(148, 163, 184, 0.25);
@@ -676,20 +655,8 @@ html, body {
     align-items: center;
     justify-content: center;
 }
-
-.btn-min-sector:hover {
-    background: #1f538d;
-    border-color: #60a5fa;
-    color: #ffffff;
-}
-
-.sector-badges {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 4px;
-}
-
+.btn-min-sector:hover { background: #1f538d; border-color: #60a5fa; color: #ffffff; }
+.sector-badges { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
 .badge {
     font-size: 10px;
     font-weight: 700;
@@ -698,14 +665,12 @@ html, body {
     letter-spacing: 0.2px;
     white-space: nowrap;
 }
-
 .badge-ligada { background: rgba(0, 168, 63, 0.22); color: #00E676; border: 1px solid rgba(0, 168, 63, 0.55); }
 .badge-manut  { background: rgba(255, 234, 0, 0.18); color: #FFEA00; border: 1px solid rgba(255, 234, 0, 0.50); }
 .badge-setup  { background: rgba(255, 152, 0, 0.20); color: #FFB74D; border: 1px solid rgba(255, 152, 0, 0.55); }
 .badge-parada { background: rgba(150, 150, 150, 0.18); color: #BDBDBD; border: 1px solid rgba(150, 150, 150, 0.40); }
 .badge-piscar { background: rgba(255, 215, 0, 0.25); color: #FFD700; border: 1px solid #FFD700; }
 
-/* Corpo rolável independente de cada coluna */
 .sector-body {
     flex: 1;
     min-height: 0;
@@ -714,17 +679,9 @@ html, body {
     scrollbar-width: thin;
     scrollbar-color: #3b4252 transparent;
 }
+.sector-body::-webkit-scrollbar { width: 6px; }
+.sector-body::-webkit-scrollbar-thumb { background: #3b4252; border-radius: 999px; }
 
-.sector-body::-webkit-scrollbar {
-    width: 6px;
-}
-
-.sector-body::-webkit-scrollbar-thumb {
-    background: #3b4252;
-    border-radius: 999px;
-}
-
-/* Grid fluido: 1 ou 2+ cards lado a lado conforme a largura da coluna e densidade */
 .cards-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--card-min-w)), 1fr));
@@ -743,13 +700,8 @@ html, body {
     letter-spacing: 0.7px;
     text-transform: uppercase;
 }
-
 .divisor-coluna::before,
-.divisor-coluna::after {
-    content: "";
-    flex: 1;
-    border-top: 1px dashed #475569;
-}
+.divisor-coluna::after { content: ""; flex: 1; border-top: 1px dashed #475569; }
 
 .vazio-ligada {
     text-align: center;
@@ -761,14 +713,25 @@ html, body {
     margin-bottom: 6px;
 }
 
-/* ==========================================================================
-   CARDS DE MÁQUINA (ESTILO ZSQL02 + COMPACTO EM 2 LINHAS + EXPANSÃO AO CLICAR)
-   ========================================================================== */
+.diag-box {
+    width: 100%;
+    max-width: 640px;
+    margin: auto;
+    padding: 18px 20px;
+    border-radius: 8px;
+    border: 1px solid rgba(148, 163, 184, 0.30);
+    background: #161a24;
+    text-align: center;
+    line-height: 1.5;
+}
+.diag-title { font-size: 15px; font-weight: 800; color: #f8fafc; margin-bottom: 6px; }
+.diag-sub { font-size: 12.5px; color: #cbd5e1; }
+.diag-uid { margin-top: 8px; font-size: 11.5px; color: #93c5fd; font-family: Consolas, monospace; user-select: text; }
+
 @keyframes zsql-blink-header {
     0%, 100% { opacity: 1; }
     50% { opacity: 0.20; }
 }
-
 @keyframes zsql-blink-borda {
     0%, 100% { box-shadow: 0 0 0 2px #8c8c8c; }
     50% { box-shadow: 0 0 14px 3px #FFD700; }
@@ -782,16 +745,8 @@ html, body {
     transition: transform 0.12s ease, box-shadow 0.15s ease;
     position: relative;
 }
-
-.zsql-card:hover {
-    transform: translateY(-1px);
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
-}
-
-.zsql-card.pinned {
-    outline: 2px solid #38bdf8;
-    outline-offset: -1px;
-}
+.zsql-card:hover { transform: translateY(-1px); box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35); }
+.zsql-card.pinned { outline: 2px solid #38bdf8; outline-offset: -1px; }
 
 .zsql-header {
     display: flex;
@@ -804,7 +759,6 @@ html, body {
     padding: var(--header-pad);
     letter-spacing: 0.15px;
 }
-
 .zsql-header-name {
     overflow: hidden;
     text-overflow: ellipsis;
@@ -813,7 +767,6 @@ html, body {
     align-items: center;
     gap: 4px;
 }
-
 .zsql-header-pill {
     font-size: var(--pill-font);
     font-weight: 800;
@@ -824,7 +777,6 @@ html, body {
     white-space: nowrap;
     flex-shrink: 0;
 }
-
 .hpill-ligada   { background: #00E676; color: #003314; }
 .hpill-arranque { background: #FFEA00; color: #004D1A; box-shadow: 0 0 6px rgba(255, 234, 0, 0.75); }
 .hpill-parando  { background: #FF5252; color: #FFFFFF; border: 1px solid #FFD700; }
@@ -835,18 +787,8 @@ html, body {
 .zsql-faixa-amarela { height: var(--faixa-h); width: 100%; background: #FFEA00; }
 .zsql-faixa-laranja { height: var(--faixa-h); width: 100%; background: #FF9800; }
 
-.zsql-body {
-    padding: var(--body-pad);
-    color: #0D2359;
-}
-
-.zsql-main-line {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 6px;
-}
-
+.zsql-body { padding: var(--body-pad); color: #0D2359; }
+.zsql-main-line { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
 .zsql-energia {
     font-size: var(--energia-font);
     font-weight: 800;
@@ -856,7 +798,6 @@ html, body {
     background: rgba(13, 35, 89, 0.12);
     white-space: nowrap;
 }
-
 .zsql-tempo {
     font-size: var(--tempo-font);
     font-weight: 800;
@@ -864,7 +805,6 @@ html, body {
     white-space: nowrap;
     font-variant-numeric: tabular-nums;
 }
-
 .zsql-sub-meta {
     display: none;
     margin-top: 4px;
@@ -873,12 +813,8 @@ html, body {
     color: #334155;
     justify-content: space-between;
 }
+body.density-grande .zsql-sub-meta { display: flex; }
 
-body.density-grande .zsql-sub-meta {
-    display: flex;
-}
-
-/* Faixa expandida ao clicar no card */
 .zsql-details {
     margin-top: 6px;
     padding-top: 6px;
@@ -890,18 +826,8 @@ body.density-grande .zsql-sub-meta {
     font-weight: 700;
     color: #1e293b;
 }
-
-.zsql-details-info {
-    display: flex;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 6px;
-}
-
-.zsql-details-actions {
-    display: flex;
-    gap: 6px;
-}
+.zsql-details-info { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px; }
+.zsql-details-actions { display: flex; gap: 6px; }
 
 .card-action-btn {
     flex: 1;
@@ -917,56 +843,20 @@ body.density-grande .zsql-sub-meta {
     cursor: pointer;
     transition: background 0.15s, color 0.15s;
 }
+.card-action-btn:hover { background: #1f538d; border-color: #1f538d; color: #ffffff; }
+.card-action-btn.pinned-active { background: #0284c7; border-color: #0369a1; color: #ffffff; }
 
-.card-action-btn:hover {
-    background: #1f538d;
-    border-color: #1f538d;
-    color: #ffffff;
-}
-
-.card-action-btn.pinned-active {
-    background: #0284c7;
-    border-color: #0369a1;
-    color: #ffffff;
-}
-
-/* Cores ZSQL02 */
-.zsql-verde {
-    background: #EAF8FC;
-    border: 2px solid #009938;
-    box-shadow: 0 2px 8px rgba(0, 153, 56, 0.22);
-}
+.zsql-verde { background: #EAF8FC; border: 2px solid #009938; box-shadow: 0 2px 8px rgba(0, 153, 56, 0.22); }
 .zsql-verde .zsql-header { background: #007A00; }
-
-.zsql-vermelho {
-    background: #D9D9D9;
-    opacity: 0.85;
-}
+.zsql-vermelho { background: #D9D9D9; opacity: 0.85; }
 .zsql-vermelho .zsql-header { background: #800000; }
-
-.zsql-setup {
-    background: #FFF3E0;
-    border: 1.5px solid #FF9800;
-}
+.zsql-setup { background: #FFF3E0; border: 1.5px solid #FF9800; }
 .zsql-setup .zsql-header { background: #800000; }
-
-.zsql-manutencao {
-    background: #FFFDE7;
-    border: 1.5px solid #E6C200;
-}
+.zsql-manutencao { background: #FFFDE7; border: 1.5px solid #E6C200; }
 .zsql-manutencao .zsql-header { background: #800000; }
+.piscando { opacity: 1 !important; animation: zsql-blink-borda 1s linear infinite; }
+.piscando .zsql-header { animation: zsql-blink-header 1s linear infinite; }
 
-.piscando {
-    opacity: 1 !important;
-    animation: zsql-blink-borda 1s linear infinite;
-}
-.piscando .zsql-header {
-    animation: zsql-blink-header 1s linear infinite;
-}
-
-/* ==========================================================================
-   LISTA ULTRA-COMPACTA E RECOLHÍVEL DE PARADAS FIXAS
-   ========================================================================== */
 .paradas-box {
     margin-top: 10px;
     border: 1px solid rgba(148, 163, 184, 0.20);
@@ -974,7 +864,6 @@ body.density-grande .zsql-sub-meta {
     background: rgba(15, 17, 23, 0.45);
     overflow: hidden;
 }
-
 .paradas-toggle {
     width: 100%;
     appearance: none;
@@ -991,26 +880,10 @@ body.density-grande .zsql-sub-meta {
     cursor: pointer;
     transition: background 0.15s;
 }
-
-.paradas-toggle:hover {
-    background: rgba(128, 0, 0, 0.45);
-}
-
-.paradas-list {
-    display: flex;
-    flex-direction: column;
-}
-
-.parada-row-wrap {
-    border-top: 1px solid rgba(148, 163, 184, 0.12);
-    cursor: pointer;
-}
-
-.parada-row-wrap.pinned {
-    border-left: 3px solid #38bdf8;
-    background: rgba(56, 189, 248, 0.08);
-}
-
+.paradas-toggle:hover { background: rgba(128, 0, 0, 0.45); }
+.paradas-list { display: flex; flex-direction: column; }
+.parada-row-wrap { border-top: 1px solid rgba(148, 163, 184, 0.12); cursor: pointer; }
+.parada-row-wrap.pinned { border-left: 3px solid #38bdf8; background: rgba(56, 189, 248, 0.08); }
 .parada-row {
     display: flex;
     align-items: center;
@@ -1021,11 +894,7 @@ body.density-grande .zsql-sub-meta {
     color: #cbd5e1;
     transition: background 0.12s;
 }
-
-.parada-row:hover {
-    background: rgba(255, 255, 255, 0.06);
-}
-
+.parada-row:hover { background: rgba(255, 255, 255, 0.06); }
 .parada-name {
     font-weight: 700;
     display: flex;
@@ -1035,22 +904,8 @@ body.density-grande .zsql-sub-meta {
     text-overflow: ellipsis;
     white-space: nowrap;
 }
-
-.parada-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: #b91c1c;
-    flex-shrink: 0;
-}
-
-.parada-right {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-shrink: 0;
-}
-
+.parada-dot { width: 7px; height: 7px; border-radius: 50%; background: #b91c1c; flex-shrink: 0; }
+.parada-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .parada-energia {
     font-size: 9.5px;
     font-weight: 800;
@@ -1060,14 +915,7 @@ body.density-grande .zsql-sub-meta {
     color: #94a3b8;
     text-transform: uppercase;
 }
-
-.parada-tempo {
-    font-size: 11.5px;
-    font-weight: 700;
-    color: #94a3b8;
-    font-variant-numeric: tabular-nums;
-}
-
+.parada-tempo { font-size: 11.5px; font-weight: 700; color: #94a3b8; font-variant-numeric: tabular-nums; }
 .parada-details {
     padding: 6px 9px 7px 9px;
     background: rgba(0, 0, 0, 0.25);
@@ -1078,19 +926,13 @@ body.density-grande .zsql-sub-meta {
     font-size: 11px;
     color: #cbd5e1;
 }
-
 .parada-details .card-action-btn {
     border-color: rgba(148, 163, 184, 0.30);
     background: rgba(255, 255, 255, 0.08);
     color: #f1f5f9;
 }
+.parada-details .card-action-btn:hover { background: #1f538d; border-color: #60a5fa; }
 
-.parada-details .card-action-btn:hover {
-    background: #1f538d;
-    border-color: #60a5fa;
-}
-
-/* Secção Outros (se existir máquina não mapeada) */
 .outros-bar {
     flex-shrink: 0;
     max-height: 150px;
@@ -1101,9 +943,6 @@ body.density-grande .zsql-sub-meta {
     background: rgba(255, 255, 255, 0.02);
 }
 
-/* ==========================================================================
-   RODAPÉ FIXO (RELÓGIO ZSQL02 + ESTADO DO PULSO)
-   ========================================================================== */
 .footer-zsql {
     flex-shrink: 0;
     display: flex;
@@ -1118,20 +957,8 @@ body.density-grande .zsql-sub-meta {
     font-weight: 700;
     border-top: 1px solid #262a34;
 }
-
-.footer-left {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 12px;
-    color: #cbd5e1;
-}
-
-.footer-right {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-}
+.footer-left { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; color: #cbd5e1; }
+.footer-right { display: flex; align-items: center; gap: 10px; }
 
 .led-online {
     width: 11px;
@@ -1141,13 +968,11 @@ body.density-grande .zsql-sub-meta {
     box-shadow: 0 0 6px #00e600;
     display: inline-block;
 }
-
 .led-online.warn {
     background: radial-gradient(circle at 35% 35%, #ffe082, #ff9800 60%, #b26a00);
     box-shadow: 0 0 6px #ff9800;
 }
 
-/* Toast de alertas */
 .toast {
     position: fixed;
     bottom: 48px;
@@ -1167,48 +992,15 @@ body.density-grande .zsql-sub-meta {
     pointer-events: none;
     transition: opacity 0.2s, transform 0.2s;
 }
+.toast.show { opacity: 1; transform: translateY(0); }
+.toast.warn { border-left-color: #FF5252; }
 
-.toast.show {
-    opacity: 1;
-    transform: translateY(0);
-}
-
-.toast.warn {
-    border-left-color: #FF5252;
-}
-
-/* ==========================================================================
-   RESPONSIVO TELEMÓVEL (1 COLUNA, SCROLL NORMAL, SEM DIVISÓRIAS)
-   ========================================================================== */
 @media (max-width: 820px) {
-    #app {
-        overflow-y: auto;
-        -webkit-overflow-scrolling: touch;
-    }
-
-    .topbar {
-        position: sticky;
-        top: 0;
-    }
-
-    .workspace {
-        overflow: visible;
-        flex: none;
-        padding: 8px;
-    }
-
-    .columns-container {
-        flex-direction: column;
-        overflow: visible;
-        gap: 10px;
-    }
-
-    .sector-col {
-        flex: none !important;
-        width: 100% !important;
-        overflow: visible;
-    }
-
+    #app { overflow-y: auto; -webkit-overflow-scrolling: touch; }
+    .topbar { position: sticky; top: 0; }
+    .workspace { overflow: visible; flex: none; padding: 8px; }
+    .columns-container { flex-direction: column; overflow: visible; gap: 10px; }
+    .sector-col { flex: none !important; width: 100% !important; overflow: visible; }
     .sector-col.minimized {
         flex: none !important;
         width: 100% !important;
@@ -1217,30 +1009,10 @@ body.density-grande .zsql-sub-meta {
         flex-direction: row;
         padding: 8px 12px;
     }
-
-    .sector-min-strip {
-        flex-direction: row;
-        justify-content: space-between;
-        height: auto;
-    }
-
-    .sector-min-title {
-        writing-mode: horizontal-tb;
-        transform: none;
-    }
-
-    .sector-body {
-        overflow: visible;
-        flex: none;
-    }
-
-    .splitter {
-        display: none !important;
-    }
-
-    .sep-v {
-        display: none;
-    }
+    .sector-min-strip { flex-direction: row; justify-content: space-between; height: auto; }
+    .sector-min-title { writing-mode: horizontal-tb; transform: none; }
+    .sector-body { overflow: visible; flex: none; }
+    .splitter, .sep-v { display: none !important; }
 }
 </style>
 </head>
@@ -1289,7 +1061,7 @@ body.density-grande .zsql-sub-meta {
                     <div class="hidden-popover" id="hidden-popover"></div>
                 </div>
 
-                <button class="btn-pill" id="btn-sound" title="Ativar/desativar alertas sonoros (Arranque e Vapor > 20 Pts)">🔇 Som OFF</button>
+                <button class="btn-pill" id="btn-sound" title="Ativar/desativar alertas sonoros (Arranque e Vapor acima de 20 Pts)">🔇 Som OFF</button>
                 <button class="btn-pill btn-reset" id="btn-reset" title="Restaurar colunas, densidade e filtros padrão">↺ Resetar layout</button>
             </div>
         </div>
@@ -1302,7 +1074,7 @@ body.density-grande .zsql-sub-meta {
 
     <footer class="footer-zsql">
         <div class="footer-left">
-            <span id="footer-sync">ZSQL02 | SINCRONIZAÇÃO: LISBOA</span>
+            <span id="footer-sync">ZSQL02 | SINCRONIZAÇÃO: LISBOA | 🔒 AUTH ATIVA</span>
             <span id="footer-pulso">🟢 Último pulso: -- | A piscar: 0</span>
         </div>
         <div class="footer-right">
@@ -1318,9 +1090,48 @@ body.density-grande .zsql-sub-meta {
 const CFG = __CONFIG_JSON__;
 const STORAGE_KEY = "painel_biomassa_layout_v1";
 
-// ============================================================================
-// NORMALIZAÇÃO E MAPAS ESTÁTICOS
-// ============================================================================
+let currentIdToken = CFG.idToken || "";
+let currentRefreshToken = CFG.refreshToken || "";
+let tokenExpiresAtMs = CFG.tokenExpiresAtMs || 0;
+let refreshEmCurso = null;
+let diagMessage = CFG.initialDiag || "";
+
+async function renovarTokenFirebase() {
+    if (!currentRefreshToken || !CFG.apiKey) return false;
+    if (refreshEmCurso) return refreshEmCurso;
+
+    refreshEmCurso = (async () => {
+        try {
+            const url = `https://securetoken.googleapis.com/v1/token?key=${encodeURIComponent(CFG.apiKey)}`;
+            const body = new URLSearchParams({
+                grant_type: "refresh_token",
+                refresh_token: currentRefreshToken
+            });
+            const resp = await fetch(url, {
+                method: "POST",
+                headers: { "Content-Type": "application/x-www-form-urlencoded" },
+                body: body.toString()
+            });
+            if (!resp.ok) return false;
+            const data = await resp.json();
+            if (data && data.id_token) {
+                currentIdToken = data.id_token;
+                if (data.refresh_token) currentRefreshToken = data.refresh_token;
+                const expiresIn = Number(data.expires_in || 3600);
+                tokenExpiresAtMs = Date.now() + expiresIn * 1000;
+                return true;
+            }
+            return false;
+        } catch (_) {
+            return false;
+        } finally {
+            refreshEmCurso = null;
+        }
+    })();
+
+    return refreshEmCurso;
+}
+
 function normalizarTexto(texto) {
     return String(texto || "")
         .normalize("NFD")
@@ -1378,13 +1189,9 @@ function deveOcultarCodigo(m) {
     const cod = normalizarTexto(m.codigo);
     const maq = normalizarTexto(m.maquina);
     const comp = normalizarTexto(obterNomeCompleto(m));
-    if (OCULTAS_SET.has(cod) || OCULTAS_SET.has(maq) || OCULTAS_SET.has(comp)) {
-        return true;
-    }
+    if (OCULTAS_SET.has(cod) || OCULTAS_SET.has(maq) || OCULTAS_SET.has(comp)) return true;
     for (const termo of TERMOS_OCULTOS) {
-        if (cod.includes(termo) || maq.includes(termo) || comp.includes(termo)) {
-            return true;
-        }
+        if (cod.includes(termo) || maq.includes(termo) || comp.includes(termo)) return true;
     }
     return false;
 }
@@ -1405,9 +1212,6 @@ function obterPesoVapor(m) {
     return 2;
 }
 
-// ============================================================================
-// RELÓGIO SINCRONIZADO COM LISBOA / ZSQL02
-// ============================================================================
 const fmtLisbonParts = new Intl.DateTimeFormat("en-GB", {
     timeZone: "Europe/Lisbon",
     year: "numeric", month: "2-digit", day: "2-digit",
@@ -1486,9 +1290,6 @@ function formatDuracao(totalSeg) {
     return dias > 0 ? `${dias}d ${hh}h ${mm}m ${ss}s` : `${hh}h ${mm}m ${ss}s`;
 }
 
-// ============================================================================
-// ESTADO PERSISTENTE (localStorage) + ESTADO DE SESSÃO
-// ============================================================================
 function estadoPadrao() {
     const paradasOpen = {};
     const minimizedSectors = {};
@@ -1534,7 +1335,7 @@ function carregarEstadoUI() {
 
 let uiState = carregarEstadoUI();
 let expandedCardId = null;
-let soundEnabled = false; // Sempre começa em Mudo (🔇)
+let soundEnabled = false;
 let audioCtx = null;
 let latestData = CFG.initialData || null;
 let offsetZsqlMs = calcularOffsetZsqlMs(latestData);
@@ -1546,22 +1347,15 @@ let firstPollProcessed = false;
 let toastTimer = null;
 
 function salvarEstadoUI() {
-    try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(uiState));
-    } catch (_) {}
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(uiState)); } catch (_) {}
 }
 
-// ============================================================================
-// ALERTAS SONOROS (WEB AUDIO API — ZERO FICHEIROS EXTERNOS)
-// ============================================================================
 function garantirAudioCtx() {
     if (!audioCtx) {
         const AC = window.AudioContext || window.webkitAudioContext;
         if (AC) audioCtx = new AC();
     }
-    if (audioCtx && audioCtx.state === "suspended") {
-        audioCtx.resume();
-    }
+    if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
 }
 
 function tocarTom(freq, inicioOffset, duracao, tipo = "sine", volume = 0.14) {
@@ -1599,25 +1393,15 @@ function mostrarToast(msg, isWarn = false) {
     el.textContent = msg;
     el.className = "toast show" + (isWarn ? " warn" : "");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => {
-        el.classList.remove("show");
-    }, 4500);
+    toastTimer = setTimeout(() => { el.classList.remove("show"); }, 4500);
 }
 
-// ============================================================================
-// ORDENAÇÃO E FILTRAGEM
-// ============================================================================
 function compararMaquinas(a, b) {
     const pinA = uiState.pinned.includes(obterIdMaquina(a)) ? 0 : 1;
     const pinB = uiState.pinned.includes(obterIdMaquina(b)) ? 0 : 1;
     if (pinA !== pinB) return pinA - pinB;
 
-    const mapaPrio = {
-        "VERDE": 0,
-        "AMARELO_MANUTENCAO": 1,
-        "AMARELO_SETUP": 2,
-        "VERMELHO": 3
-    };
+    const mapaPrio = { "VERDE": 0, "AMARELO_MANUTENCAO": 1, "AMARELO_SETUP": 2, "VERMELHO": 3 };
     const pA = mapaPrio[obterEstadoBase(a)] ?? 2;
     const pB = mapaPrio[obterEstadoBase(b)] ?? 2;
     if (pA !== pB) return pA - pB;
@@ -1642,13 +1426,9 @@ function passaNosFiltros(m) {
         const en = normalizarTexto(m.energia || "VAPOR");
         if (en !== uiState.filterEnergia) return false;
     }
-
     return true;
 }
 
-// ============================================================================
-// RENDERIZAÇÃO DE CARDS E PARADAS
-// ============================================================================
 function montarDetalhesHtml(m, isPinned, inicioStr, energia, pesoVapor) {
     const id = obterIdMaquina(m);
     const dataCurta = formatInicioCurto(inicioStr);
@@ -1783,12 +1563,8 @@ function montarLinhaParadaHtml(m, agoraUtcMs) {
     `;
 }
 
-// ============================================================================
-// RENDERIZAÇÃO GERAL DO PAINEL (COM PRESERVAÇÃO DE SCROLL)
-// ============================================================================
 function aplicarEstiloBotoes() {
     document.body.className = `density-${uiState.density}`;
-
     document.querySelectorAll("[data-filter-estado]").forEach(btn => {
         btn.classList.toggle("active", btn.dataset.filterEstado === uiState.filterEstado);
     });
@@ -1798,7 +1574,6 @@ function aplicarEstiloBotoes() {
     document.querySelectorAll("[data-density]").forEach(btn => {
         btn.classList.toggle("active", btn.dataset.density === uiState.density);
     });
-
     const btnSound = document.getElementById("btn-sound");
     btnSound.textContent = soundEnabled ? "🔊 Som ON" : "🔇 Som OFF";
     btnSound.classList.toggle("sound-on", soundEnabled);
@@ -1821,7 +1596,6 @@ function atualizarMenuOcultas(todasMaquinas) {
 
     wrap.style.display = "block";
     btn.textContent = `👁️ Ocultas (${listaOcultas.length})`;
-
     pop.innerHTML = `
         <div class="hidden-popover-header">
             <span>Ocultas no ecrã</span>
@@ -1850,8 +1624,7 @@ function calcularFlexColunas() {
 
 function aplicarLargurasNoDom() {
     const flexes = calcularFlexColunas();
-    const cols = document.querySelectorAll(".sector-col[data-sector]");
-    cols.forEach(col => {
+    document.querySelectorAll(".sector-col[data-sector]").forEach(col => {
         const s = col.dataset.sector;
         const i = CFG.ordemSetores.indexOf(s);
         if (i !== -1 && !uiState.minimizedSectors[s]) {
@@ -1867,26 +1640,30 @@ function renderizarPainel() {
     const outrosBar = document.getElementById("outros-bar");
 
     if (!latestData || !latestData.maquinas) {
-        container.innerHTML = `<div class="vazio-ligada" style="width:100%; margin:auto;">Aguardando dados do monitor local...</div>`;
+        const msgDetalhe = diagMessage || "Aguardando o primeiro envio do monitor local...";
+        const uidInfo = CFG.uid ? `<div class="diag-uid">UID autenticado neste painel: ${escapeHtml(CFG.uid)}</div>` : "";
+        container.innerHTML = `
+            <div class="diag-box">
+                <div class="diag-title">Aguardando dados do monitor local</div>
+                <div class="diag-sub">${escapeHtml(msgDetalhe)}</div>
+                ${uidInfo}
+            </div>
+        `;
         return;
     }
 
-    // Guarda o scroll de cada coluna antes de atualizar o HTML
     const scrolls = {};
     document.querySelectorAll(".sector-body[data-sector-body]").forEach(el => {
         scrolls[el.dataset.sectorBody] = el.scrollTop;
     });
 
     const agoraUtcMs = Date.now() + offsetZsqlMs;
-
     let maquinas = Array.isArray(latestData.maquinas)
         ? latestData.maquinas
         : Object.values(latestData.maquinas);
 
-    // 1. Remove máquinas ocultas no código (regras fixas)
     maquinas = maquinas.filter(m => !deveOcultarCodigo(m));
 
-    // 2. MÉTRICAS REAIS DA FÁBRICA (IGNORA FILTROS VISUAIS E OCULTAS NA UI)
     const totalLigadasReal = maquinas.filter(m => obterEstadoBase(m) === "VERDE").length;
     const cargaVaporReal = maquinas.reduce((acc, m) => {
         if (obterEstadoBase(m) === "VERDE" && normalizarTexto(m.energia) === "VAPOR") {
@@ -1906,13 +1683,13 @@ function renderizarPainel() {
     document.getElementById("alerta-vapor").style.display = cargaVaporReal > 20 ? "inline-flex" : "none";
 
     const fonte = String(latestData.relogio_fonte || "lisboa").toUpperCase();
-    document.getElementById("footer-sync").textContent = `ZSQL02 | SINCRONIZAÇÃO: ${fonte}`;
+    const seloAuth = currentIdToken ? "🔒 AUTH ATIVA" : "⚠️ SEM AUTH";
+    document.getElementById("footer-sync").textContent = `ZSQL02 | SINCRONIZAÇÃO: ${fonte} | ${seloAuth}`;
     document.getElementById("footer-pulso").textContent =
         `🟢 Último pulso: ${latestData.atualizado_em || "--"} | A piscar: ${qtdPiscandoReal}`;
 
     atualizarMenuOcultas(maquinas);
 
-    // 3. Agrupa por setor (mantendo contagens reais por setor nos badges)
     const gruposReais = { "Outros": [] };
     const gruposVisiveis = { "Outros": [] };
     CFG.ordemSetores.forEach(s => {
@@ -1923,9 +1700,7 @@ function renderizarPainel() {
     maquinas.forEach(m => {
         const setor = identificarSetor(m);
         gruposReais[setor].push(m);
-        if (passaNosFiltros(m)) {
-            gruposVisiveis[setor].push(m);
-        }
+        if (passaNosFiltros(m)) gruposVisiveis[setor].push(m);
     });
 
     const flexes = calcularFlexColunas();
@@ -1960,10 +1735,6 @@ function renderizarPainel() {
             badges.push(`<span class="badge badge-parada">🔴 ${qtdParada}</span>`);
             if (qtdPiscar > 0) badges.push(`<span class="badge badge-piscar">🔔 ${qtdPiscar}</span>`);
 
-            // Separação de grupos dentro da coluna:
-            // 1) Ligadas / Arranque (VERDE)
-            // 2) Manutenção, Setup e Parando (VERMELHO a piscar) -> sempre visíveis em cards compactos!
-            // 3) Paradas fixas (VERMELHO sem piscar) -> lista 1-linha recolhível
             const ligadas = listaVis.filter(m => obterEstadoBase(m) === "VERDE");
             const destaqueAtencao = listaVis.filter(m => {
                 const est = obterEstadoBase(m);
@@ -1980,9 +1751,7 @@ function renderizarPainel() {
             }
 
             if (destaqueAtencao.length > 0) {
-                if (ligadas.length > 0) {
-                    corpoHtml += `<div class="divisor-coluna">Manutenção / Setup / Parando</div>`;
-                }
+                if (ligadas.length > 0) corpoHtml += `<div class="divisor-coluna">Manutenção / Setup / Parando</div>`;
                 corpoHtml += `<div class="cards-grid">${destaqueAtencao.map(m => montarCardHtml(m, agoraUtcMs)).join("")}</div>`;
             }
 
@@ -1999,9 +1768,7 @@ function renderizarPainel() {
                 `;
             }
 
-            if (!corpoHtml) {
-                corpoHtml = `<div class="vazio-ligada">Sem máquinas correspondentes ao filtro</div>`;
-            }
+            if (!corpoHtml) corpoHtml = `<div class="vazio-ligada">Sem máquinas correspondentes ao filtro</div>`;
 
             htmlPartes.push(`
                 <section class="sector-col" data-sector="${escapeHtml(setor)}" style="flex: 1 1 ${flexes[idx].toFixed(2)}%;">
@@ -2019,7 +1786,6 @@ function renderizarPainel() {
             `);
         }
 
-        // Divisória arrastável entre colunas adjacentes
         if (idx < CFG.ordemSetores.length - 1) {
             const nextSetor = CFG.ordemSetores[idx + 1];
             const desabilitada = isMin || Boolean(uiState.minimizedSectors[nextSetor]);
@@ -2031,7 +1797,6 @@ function renderizarPainel() {
 
     container.innerHTML = htmlPartes.join("");
 
-    // Secção Outros (se surgir alguma máquina não mapeada)
     const outrosVis = gruposVisiveis["Outros"].slice().sort(compararMaquinas);
     if (outrosVis.length > 0) {
         outrosBar.style.display = "block";
@@ -2043,16 +1808,12 @@ function renderizarPainel() {
         outrosBar.style.display = "none";
     }
 
-    // Restaura o scroll de cada coluna
     document.querySelectorAll(".sector-body[data-sector-body]").forEach(el => {
         const s = el.dataset.sectorBody;
         if (s in scrolls) el.scrollTop = scrolls[s];
     });
 }
 
-// ============================================================================
-// POLLING FIREBASE (2s) + DETEÇÃO DE ALERTAS SONOROS
-// ============================================================================
 function verificarAlertas(dados) {
     if (!dados || !dados.maquinas) return;
     let maquinas = Array.isArray(dados.maquinas) ? dados.maquinas : Object.values(dados.maquinas);
@@ -2060,16 +1821,14 @@ function verificarAlertas(dados) {
 
     const novasPiscandoVerde = new Set();
     const arranquesNovos = [];
-
     let cargaVapor = 0;
+
     maquinas.forEach(m => {
         const est = obterEstadoBase(m);
         const id = obterIdMaquina(m);
         if (est === "VERDE" && m.piscando) {
             novasPiscandoVerde.add(id);
-            if (firstPollProcessed && !prevBlinkingGreen.has(id)) {
-                arranquesNovos.push(obterNomeCompleto(m));
-            }
+            if (firstPollProcessed && !prevBlinkingGreen.has(id)) arranquesNovos.push(obterNomeCompleto(m));
         }
         if (est === "VERDE" && normalizarTexto(m.energia) === "VAPOR") {
             cargaVapor += obterPesoVapor(m);
@@ -2097,15 +1856,47 @@ function verificarAlertas(dados) {
     prevBlinkingGreen = novasPiscandoVerde;
 }
 
+async function fetchComAuth() {
+    if (currentRefreshToken && Date.now() > tokenExpiresAtMs - 300000) {
+        await renovarTokenFirebase();
+    }
+
+    const montarUrl = () =>
+        currentIdToken
+            ? `${CFG.firebaseUrl}?auth=${encodeURIComponent(currentIdToken)}`
+            : CFG.firebaseUrl;
+
+    let resp = await fetch(montarUrl(), { cache: "no-store" });
+
+    if ((resp.status === 401 || resp.status === 403) && currentRefreshToken) {
+        const renovou = await renovarTokenFirebase();
+        if (renovou) {
+            resp = await fetch(montarUrl(), { cache: "no-store" });
+        }
+    }
+    return resp;
+}
+
 async function buscarFirebase() {
     const led = document.getElementById("led-online");
     try {
-        const resp = await fetch(CFG.firebaseUrl, { cache: "no-store" });
-        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        const resp = await fetchComAuth();
+        if (!resp.ok) {
+            led.classList.add("warn");
+            if (!latestData || !latestData.maquinas) {
+                diagMessage = resp.status === 401 || resp.status === 403
+                    ? `Permissão negada pelo Firebase (HTTP ${resp.status}). Confirme se o UID abaixo está nas Regras do Firebase.`
+                    : `Erro HTTP ${resp.status} ao consultar o Firebase.`;
+                renderizarPainel();
+            }
+            return;
+        }
+
         const dados = await resp.json();
         led.classList.remove("warn");
 
-        if (dados) {
+        if (dados && dados.maquinas) {
+            diagMessage = "";
             offsetZsqlMs = calcularOffsetZsqlMs(dados);
             verificarAlertas(dados);
 
@@ -2120,18 +1911,19 @@ async function buscarFirebase() {
                 lastPayloadHash = novoHash;
                 renderizarPainel();
             }
+        } else {
+            diagMessage = dados === null
+                ? "Ligação autenticada OK (HTTP 200), mas /painel_biomassa está vazio. Confirme se o monitor da fábrica já está a gravar com autenticação."
+                : "Ligação autenticada OK (HTTP 200), mas o objeto recebido não contém a lista 'maquinas'.";
+            if (!latestData || !latestData.maquinas) renderizarPainel();
         }
     } catch (_) {
         led.classList.add("warn");
     }
 }
 
-// ============================================================================
-// TICK DE 1 SEGUNDO (RELÓGIO ZSQL02 + CRONÓMETROS IN-PLACE SEM REBUILD)
-// ============================================================================
 function atualizarRelogioECronometros() {
     const agoraUtcMs = Date.now() + offsetZsqlMs;
-
     const partes = Object.fromEntries(
         fmtLisbonParts.formatToParts(new Date(agoraUtcMs)).map(p => [p.type, p.value])
     );
@@ -2146,9 +1938,6 @@ function atualizarRelogioECronometros() {
     });
 }
 
-// ============================================================================
-// ARRASTE DAS DIVISÓRIAS DE COLUNA (POINTER EVENTS)
-// ============================================================================
 let dragState = null;
 
 document.addEventListener("pointerdown", e => {
@@ -2159,7 +1948,6 @@ document.addEventListener("pointerdown", e => {
     const container = document.getElementById("columns-container");
     const rect = container.getBoundingClientRect();
 
-    // Soma real das larguras das colunas não minimizadas
     const minColsCount = CFG.ordemSetores.filter(s => uiState.minimizedSectors[s]).length;
     const availWidth = rect.width - (minColsCount * 42) - 20;
     if (availWidth <= 0) return;
@@ -2209,11 +1997,7 @@ document.addEventListener("dblclick", e => {
     mostrarToast("↔️ Largura das colunas equilibrada");
 });
 
-// ============================================================================
-// DELEGAÇÃO DE CLIQUES (FILTROS, DENSIDADE, CARDS, PIN, OCULTAR, RESET)
-// ============================================================================
 document.addEventListener("click", e => {
-    // 1. Filtros de Estado
     const btnEstado = e.target.closest("[data-filter-estado]");
     if (btnEstado) {
         uiState.filterEstado = btnEstado.dataset.filterEstado;
@@ -2222,7 +2006,6 @@ document.addEventListener("click", e => {
         return;
     }
 
-    // 2. Filtros de Energia
     const btnEnergia = e.target.closest("[data-filter-energia]");
     if (btnEnergia) {
         uiState.filterEnergia = btnEnergia.dataset.filterEnergia;
@@ -2231,7 +2014,6 @@ document.addEventListener("click", e => {
         return;
     }
 
-    // 3. Densidade
     const btnDensity = e.target.closest("[data-density]");
     if (btnDensity) {
         uiState.density = btnDensity.dataset.density;
@@ -2240,7 +2022,6 @@ document.addEventListener("click", e => {
         return;
     }
 
-    // 4. Botão Som
     if (e.target.closest("#btn-sound")) {
         soundEnabled = !soundEnabled;
         if (soundEnabled) {
@@ -2254,7 +2035,6 @@ document.addEventListener("click", e => {
         return;
     }
 
-    // 5. Resetar Layout
     if (e.target.closest("#btn-reset")) {
         localStorage.removeItem(STORAGE_KEY);
         uiState = estadoPadrao();
@@ -2265,7 +2045,6 @@ document.addEventListener("click", e => {
         return;
     }
 
-    // 6. Menu de máquinas ocultas
     if (e.target.closest("#btn-hidden-menu")) {
         document.getElementById("hidden-popover").classList.toggle("open");
         return;
@@ -2288,7 +2067,6 @@ document.addEventListener("click", e => {
         document.getElementById("hidden-popover").classList.remove("open");
     }
 
-    // 7. Minimizar / Restaurar setor
     const btnMin = e.target.closest("[data-min-sector]");
     if (btnMin) {
         const s = btnMin.dataset.minSector;
@@ -2311,7 +2089,6 @@ document.addEventListener("click", e => {
         return;
     }
 
-    // 8. Recolher / Expandir lista de Paradas
     const btnParadas = e.target.closest("[data-toggle-paradas]");
     if (btnParadas) {
         const s = btnParadas.dataset.toggleParadas;
@@ -2321,17 +2098,13 @@ document.addEventListener("click", e => {
         return;
     }
 
-    // 9. Ações internas do card (Fixar / Ocultar)
     const btnAction = e.target.closest("[data-action]");
     if (btnAction) {
         const action = btnAction.dataset.action;
         const id = btnAction.dataset.id;
         if (action === "pin") {
-            if (uiState.pinned.includes(id)) {
-                uiState.pinned = uiState.pinned.filter(x => x !== id);
-            } else {
-                uiState.pinned.push(id);
-            }
+            if (uiState.pinned.includes(id)) uiState.pinned = uiState.pinned.filter(x => x !== id);
+            else uiState.pinned.push(id);
         } else if (action === "hide") {
             if (!uiState.hiddenUI.includes(id)) uiState.hiddenUI.push(id);
             if (expandedCardId === id) expandedCardId = null;
@@ -2341,7 +2114,6 @@ document.addEventListener("click", e => {
         return;
     }
 
-    // 10. Clique num card ou linha parada (abre/fecha detalhes)
     const cardEl = e.target.closest("[data-card-id]");
     if (cardEl) {
         const id = cardEl.dataset.cardId;
@@ -2351,10 +2123,7 @@ document.addEventListener("click", e => {
     }
 });
 
-// ============================================================================
-// ARRANQUE
-// ============================================================================
-if (latestData) {
+if (latestData && latestData.maquinas) {
     lastPayloadHash = JSON.stringify({
         maquinas: latestData.maquinas,
         atualizado_em: latestData.atualizado_em,
